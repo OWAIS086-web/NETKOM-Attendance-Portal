@@ -19,11 +19,11 @@ function logout() { setSession('', ''); router.push('/login') }
 </script>
 
 <template>
-  <div v-if="auth.token && route.path !== '/login'" class="shell">
+  <div v-if="auth.token && route.path !== '/login'" class="app-shell">
     <!-- Sidebar (desktop) / drawer (tablet & mobile) -->
-    <aside class="side" :class="{ open: drawer }">
-      <div class="brand">
-        <div class="mark"><span>N</span></div>
+    <aside class="app-side" :class="{ open: drawer }">
+      <div class="app-brand">
+        <div class="app-mark"><span>N</span></div>
         <div><b>NETKOM</b><small>Attendance Portal</small></div>
       </div>
       <nav>
@@ -31,30 +31,30 @@ function logout() { setSession('', ''); router.push('/login') }
           <svg viewBox="0 0 24 24"><path :d="n.icon" /></svg><span>{{ n.label }}</span>
         </router-link>
       </nav>
-      <div class="user">
-        <div class="avatar">{{ auth.username.slice(0, 1).toUpperCase() }}</div>
-        <div class="who"><b>{{ auth.username }}</b><small>HR administrator</small></div>
+      <div class="app-user">
+        <div class="app-avatar">{{ auth.username.slice(0, 1).toUpperCase() }}</div>
+        <div class="app-who"><b>{{ auth.username }}</b><small>HR administrator</small></div>
         <button class="ghost icon" title="Log out" @click="logout">
           <svg viewBox="0 0 24 24"><path d="M16 17v-3H9v-4h7V7l5 5-5 5ZM14 2a2 2 0 0 1 2 2v2h-2V4H5v16h9v-2h2v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9Z" /></svg>
         </button>
       </div>
     </aside>
-    <div v-if="drawer" class="scrim" @click="drawer = false" />
+    <div v-if="drawer" class="app-scrim" @click="drawer = false" />
 
-    <div class="content">
-      <header class="top">
-        <button class="ghost icon burger" aria-label="Menu" @click="drawer = true">
+    <div class="app-content">
+      <header class="app-top">
+        <button class="ghost icon app-burger" aria-label="Menu" @click="drawer = true">
           <svg viewBox="0 0 24 24"><path d="M3 6h18v2H3V6Zm0 5h18v2H3v-2Zm0 5h18v2H3v-2Z" /></svg>
         </button>
-        <div class="crumb"><span class="muted">NETKOM /</span> {{ title() }}</div>
-        <span class="grow" />
-        <span class="live"><i /> System online</span>
+        <div class="app-crumb"><span class="muted">NETKOM /</span> {{ title() }}</div>
+        <span class="app-grow" />
+        <span class="app-live"><i /> System online</span>
       </header>
       <main><router-view v-slot="{ Component }"><transition name="page" mode="out-in"><component :is="Component" /></transition></router-view></main>
     </div>
 
     <!-- Bottom tabs (mobile) -->
-    <nav class="tabs">
+    <nav class="app-tabs">
       <router-link v-for="n in NAV" :key="n.to" :to="n.to">
         <svg viewBox="0 0 24 24"><path :d="n.icon" /></svg><span>{{ n.short }}</span>
       </router-link>
@@ -64,61 +64,61 @@ function logout() { setSession('', ''); router.push('/login') }
 </template>
 
 <style>
-.shell { display: flex; min-height: 100vh; }
-.side { width: 250px; flex: none; position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 18px; padding: 20px 14px;
+.app-shell { display: flex; min-height: 100vh; }
+.app-side { width: 250px; flex: none; position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 18px; padding: 20px 14px;
   background: linear-gradient(180deg, rgba(5,24,26,.97), rgba(3,14,15,.97)); border-right: 1px solid var(--line); z-index: 40; }
-.brand { display: flex; align-items: center; gap: 12px; padding: 0 6px 10px; border-bottom: 1px solid var(--line); }
-.brand b { display: block; font-size: 18px; letter-spacing: 3px; color: #ccfbf1; }
-.brand small { color: var(--muted); font-size: 12px; letter-spacing: .5px; }
-.mark { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; position: relative;
+.app-brand { display: flex; align-items: center; gap: 12px; padding: 0 6px 10px; border-bottom: 1px solid var(--line); }
+.app-brand b { display: block; font-size: 18px; letter-spacing: 3px; color: #ccfbf1; }
+.app-brand small { color: var(--muted); font-size: 12px; letter-spacing: .5px; }
+.app-mark { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; position: relative;
   background: conic-gradient(from 0deg, #2dd4bf, #0e7490, #2dd4bf); animation: markspin 6s linear infinite; }
-.mark span { position: absolute; inset: 2px; border-radius: 10px; background: #062022; display: grid; place-items: center; font-weight: 800; color: #5eead4; animation: markspin 6s linear infinite reverse; }
+.app-mark span { position: absolute; inset: 2px; border-radius: 10px; background: #062022; display: grid; place-items: center; font-weight: 800; color: #5eead4; animation: markspin 6s linear infinite reverse; }
 @keyframes markspin { to { transform: rotate(360deg); } }
-.side nav { display: flex; flex-direction: column; gap: 4px; flex: 1; }
-.side nav a { display: flex; align-items: center; gap: 12px; padding: 11px 12px; border-radius: 12px; color: #b6d8d4; position: relative; transition: background .2s, color .2s; }
-.side nav a svg { width: 20px; height: 20px; fill: currentColor; flex: none; }
-.side nav a:hover { background: rgba(45,212,191,.07); color: #e6fffb; }
-.side nav a.router-link-active { background: linear-gradient(90deg, rgba(45,212,191,.18), rgba(45,212,191,.04)); color: #5eead4; }
-.side nav a.router-link-active::before { content: ''; position: absolute; left: -14px; top: 8px; bottom: 8px; width: 3px; border-radius: 3px; background: #2dd4bf; box-shadow: 0 0 10px #2dd4bf; }
-.user { display: flex; align-items: center; gap: 10px; padding: 12px 8px 0; border-top: 1px solid var(--line); }
-.user .who { flex: 1; min-width: 0; } .user .who b { display: block; overflow: hidden; text-overflow: ellipsis; } .user small { color: var(--muted); font-size: 12px; }
-.avatar { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; background: #134e4a; color: #99f6e4; font-weight: 700; flex: none; }
+.app-side nav { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.app-side nav a { display: flex; align-items: center; gap: 12px; padding: 11px 12px; border-radius: 12px; color: #b6d8d4; position: relative; transition: background .2s, color .2s; }
+.app-side nav a svg { width: 20px; height: 20px; fill: currentColor; flex: none; }
+.app-side nav a:hover { background: rgba(45,212,191,.07); color: #e6fffb; }
+.app-side nav a.router-link-active { background: linear-gradient(90deg, rgba(45,212,191,.18), rgba(45,212,191,.04)); color: #5eead4; }
+.app-side nav a.router-link-active::before { content: ''; position: absolute; left: -14px; top: 8px; bottom: 8px; width: 3px; border-radius: 3px; background: #2dd4bf; box-shadow: 0 0 10px #2dd4bf; }
+.app-user { display: flex; align-items: center; gap: 10px; padding: 12px 8px 0; border-top: 1px solid var(--line); }
+.app-user .app-who { flex: 1; min-width: 0; } .app-user .app-who b { display: block; overflow: hidden; text-overflow: ellipsis; } .app-user small { color: var(--muted); font-size: 12px; }
+.app-avatar { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; background: #134e4a; color: #99f6e4; font-weight: 700; flex: none; }
 button.icon { padding: 8px; display: grid; place-items: center; border-radius: 10px; }
 button.icon svg { width: 20px; height: 20px; fill: currentColor; }
 
-.content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-.top { position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: 12px; padding: 12px 28px;
+.app-content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.app-top { position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: 12px; padding: 12px 28px;
   background: rgba(4,18,20,.8); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
-.crumb { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.grow { flex: 1; }
-.live { font-size: 12px; color: #86efac; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
-.live i { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 0 rgba(34,197,94,.6); animation: ping 2s infinite; }
+.app-crumb { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.app-grow { flex: 1; }
+.app-live { font-size: 12px; color: #86efac; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.app-live i { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 0 rgba(34,197,94,.6); animation: ping 2s infinite; }
 @keyframes ping { 70% { box-shadow: 0 0 0 8px rgba(34,197,94,0); } 100% { box-shadow: 0 0 0 0 rgba(34,197,94,0); } }
-.burger { display: none; }
+button.app-burger { display: none; }
 main { width: 100%; max-width: 1280px; margin: 0 auto; padding: 24px 28px 40px; }
 .page-enter-active, .page-leave-active { transition: opacity .22s, transform .22s; }
 .page-enter-from { opacity: 0; transform: translateY(10px); } .page-leave-to { opacity: 0; transform: translateY(-6px); }
-.scrim { display: none; }
-.tabs { display: none; }
+.app-scrim { display: none; }
+.app-tabs { display: none; }
 
 /* Tablet: sidebar becomes a slide-in drawer */
 @media (max-width: 1024px) {
-  .side { position: fixed; left: 0; top: 0; bottom: 0; transform: translateX(-105%); transition: transform .28s ease; box-shadow: 20px 0 40px rgba(0,0,0,.4); }
-  .side.open { transform: none; }
-  .scrim { display: block; position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 35; animation: fade .2s; }
-  .burger { display: grid; }
-  .top { padding: 10px 16px; }
+  .app-side { position: fixed; left: 0; top: 0; bottom: 0; transform: translateX(-105%); transition: transform .28s ease; box-shadow: 20px 0 40px rgba(0,0,0,.4); }
+  .app-side.open { transform: none; }
+  .app-scrim { display: block; position: fixed; inset: 0; background: rgba(0,0,0,.5); z-index: 35; animation: fade .2s; }
+  button.app-burger { display: grid; }
+  .app-top { padding: 10px 16px; }
   main { padding: 18px 16px 32px; }
 }
 /* Phone: bottom tab bar */
 @media (max-width: 640px) {
-  .live { display: none; }
+  .app-live { display: none; }
   main { padding: 14px 12px 96px; }
-  .tabs { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+  .app-tabs { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
     background: rgba(4,18,20,.95); backdrop-filter: blur(10px); border-top: 1px solid var(--line); }
-  .tabs a { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 6px 0; font-size: 11px; color: var(--muted); border-radius: 10px; }
-  .tabs a svg { width: 22px; height: 22px; fill: currentColor; }
-  .tabs a.router-link-active { color: #5eead4; background: rgba(45,212,191,.1); }
+  .app-tabs a { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 6px 0; font-size: 11px; color: var(--muted); border-radius: 10px; }
+  .app-tabs a svg { width: 22px; height: 22px; fill: currentColor; }
+  .app-tabs a.router-link-active { color: #5eead4; background: rgba(45,212,191,.1); }
 }
 @keyframes fade { from { opacity: 0; } }
 </style>

@@ -103,9 +103,9 @@ const marked = computed(() => result.value?.attendance || [])
       </template>
     </div>
 
-    <div v-if="result && !busy" class="side">
+    <div v-if="result && !busy" class="results">
       <div class="panel">
-        <h3>{{ result.people.length }} people · {{ result.faces.length }} faces</h3>
+        <h3>{{ result.people.length }} {{ result.people.length === 1 ? 'person' : 'people' }} · {{ result.faces.length }} {{ result.faces.length === 1 ? 'face' : 'faces' }}</h3>
         <p v-if="!result.people.length" class="muted">No person found.</p>
         <div v-for="(p, i) in result.people" :key="i" class="person">
           <b>{{ p.name || 'Person ' + (i + 1) + ' (face not visible)' }}</b>
@@ -128,8 +128,8 @@ const marked = computed(() => result.value?.attendance || [])
 /* Image takes the width it needs (tall photos stay narrow); results sit right beside it. */
 .layout { display: flex; gap: 16px; align-items: flex-start; }
 .layout > .stage { flex: 0 1 auto; }
-.layout > .side { flex: 1 1 320px; min-width: 300px; max-width: 460px; }
-@media (max-width: 900px) { .layout { flex-direction: column; align-items: stretch; } .layout > .stage { align-self: center; } .layout > .side { max-width: none; min-width: 0; } }
+.layout > .results { flex: 1 1 320px; min-width: 300px; max-width: 460px; }
+@media (max-width: 900px) { .layout { flex-direction: column; align-items: stretch; } .layout > .stage { align-self: center; } .layout > .results { max-width: none; min-width: 0; } }
 .stage { position: relative; border-radius: 10px; overflow: hidden; background: #000; }
 .stage img { display: block; width: 100%; height: 100%; }
 .stage.scanning img { filter: brightness(.8) saturate(1.1); }

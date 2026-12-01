@@ -19,7 +19,7 @@ async function submit() {
   try {
     const r = await api.json('/api/auth/login', { username: username.value.trim(), password: password.value })
     setSession(r.token, r.username, remember.value)
-    router.push('/detect')
+    router.push('/dashboard')
   } catch (e) {
     error.value = e.message
   } finally {

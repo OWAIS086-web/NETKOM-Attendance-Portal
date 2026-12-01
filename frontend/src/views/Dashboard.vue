@@ -70,9 +70,7 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
       <p v-if="!d.recent.length" class="muted">No one has been marked present today yet.</p>
       <div v-for="(r, i) in d.recent" :key="r.person_id" class="checkin" :style="{ animationDelay: i * 60 + 'ms' }">
         <div class="dot" :class="ppeOk(r.ppe) ? 'good' : 'bad'" />
-        <b>{{ r.name }}</b>
-        <span class="muted">{{ r.check_in.slice(11, 16) }} · {{ r.source }}</span>
-        <span class="grow" />
+        <div class="who"><b>{{ r.name }}</b><span class="muted">{{ r.check_in.slice(11, 16) }} · {{ r.source }}</span></div>
         <span class="badge" :class="ppeOk(r.ppe) ? 'ok' : 'bad'">{{ ppeOk(r.ppe) ? 'PPE complete' : r.ppe ? 'PPE missing' : 'Manual' }}</span>
       </div>
     </section>
@@ -103,7 +101,10 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
 .ring .fg.alt { stroke: #22c55e; }
 .ring b { position: absolute; top: 48px; left: 0; right: 0; font-size: 26px; }
 .ring small { display: block; color: var(--muted); margin-top: 4px; }
-.checkin { display: flex; align-items: center; gap: 10px; padding: 10px 4px; border-bottom: 1px solid var(--line); flex-wrap: wrap; animation: rise .4s ease-out both; }
+.checkin { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 10px 4px; border-bottom: 1px solid var(--line); animation: rise .4s ease-out both; }
+.checkin .who { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; }
+.checkin .who b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.checkin .who .muted { font-size: 13px; }
 .checkin .dot { width: 10px; height: 10px; border-radius: 50%; } .dot.good { background: var(--ok); } .dot.bad { background: var(--bad); }
 .grow { flex: 1; }
 @keyframes rise { from { opacity: 0; transform: translateY(12px); } }

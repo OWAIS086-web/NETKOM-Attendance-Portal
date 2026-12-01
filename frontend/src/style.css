@@ -1,5 +1,7 @@
 :root { --bg:#061416; --panel:#0c2224; --line:#1d4644; --text:#e6fffb; --muted:#7fa9a5; --acc:#2dd4bf; --ok:#22c55e; --bad:#f43f5e; --warn:#f59e0b; }
 * { box-sizing: border-box; }
+html { background: var(--bg); -webkit-text-size-adjust: 100%; }
+img, svg { max-width: 100%; }
 body { margin:0; font-family: "Segoe UI", system-ui, sans-serif; color:var(--text);
   background: radial-gradient(ellipse at 50% -10%, #0f3b3a 0%, var(--bg) 55%) fixed; min-height: 100vh; }
 h1,h2,h3 { margin: 0 0 12px; }
@@ -7,6 +9,15 @@ h2 { color: #ccfbf1; }
 a { color: var(--acc); text-decoration: none; }
 input, select { background:#071a1c; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:9px 12px; font-size:14px; outline: none; }
 input:focus { border-color: var(--acc); box-shadow: 0 0 0 3px rgba(45,212,191,.15); }
+/* Browser autofill paints inputs light blue/yellow; repaint them in the theme colours. */
+input:-webkit-autofill, input:-webkit-autofill:hover, input:-webkit-autofill:focus, input:-webkit-autofill:active {
+  -webkit-text-fill-color: var(--text);
+  caret-color: var(--text);
+  -webkit-box-shadow: 0 0 0 1000px #0b2a2b inset;
+  box-shadow: 0 0 0 1000px #0b2a2b inset;
+  transition: background-color 9999s ease-out 0s;
+}
+input:autofill { background: #0b2a2b; color: var(--text); }
 input[type=file] { padding: 7px; }
 input[type=file]::file-selector-button { background: var(--line); color: var(--text); border: 0; border-radius: 6px; padding: 5px 10px; margin-right: 10px; cursor: pointer; }
 button { background: linear-gradient(180deg, #5eead4, #14b8a6); color:#042f2e; border:0; border-radius:10px; padding:9px 16px; font-weight:600; cursor:pointer; }

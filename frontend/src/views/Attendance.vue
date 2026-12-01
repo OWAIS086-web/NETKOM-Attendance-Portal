@@ -99,20 +99,21 @@ watch([range, selected], load, { deep: true })
 <template>
   <div class="panel">
     <h2>Attendance records</h2>
-    <div class="row">
-      <button v-for="p in ['week', 'month', 'year', 'custom']" :key="p" :class="{ ghost: period !== p }" @click="period = p">
-        {{ p[0].toUpperCase() + p.slice(1) }}
-      </button>
-      <template v-if="period !== 'custom'">
-        <button class="ghost" @click="shift(-1)">◀</button>
+    <div class="toolbar">
+      <div class="seg">
+        <button v-for="p in ['week', 'month', 'year', 'custom']" :key="p" :class="{ on: period === p }" @click="period = p">
+          {{ p[0].toUpperCase() + p.slice(1) }}
+        </button>
+      </div>
+      <div v-if="period !== 'custom'" class="nav">
+        <button class="ghost" aria-label="Previous" @click="shift(-1)">◀</button>
         <b>{{ title }}</b>
-        <button class="ghost" @click="shift(1)">▶</button>
-      </template>
-      <template v-else>
-        <input type="date" v-model="customStart" /> <input type="date" v-model="customEnd" />
-      </template>
-      <span class="grow" style="flex: 1" />
-      <button class="ghost" :disabled="!report" @click="download">Download CSV</button>
+        <button class="ghost" aria-label="Next" @click="shift(1)">▶</button>
+      </div>
+      <div v-else class="nav dates">
+        <input type="date" v-model="customStart" aria-label="Start date" /><span class="muted">to</span><input type="date" v-model="customEnd" aria-label="End date" />
+      </div>
+      <button class="ghost csv" :disabled="!report" @click="download">Download CSV</button>
     </div>
   </div>
 
@@ -137,10 +138,10 @@ watch([range, selected], load, { deep: true })
           <h3>Summary</h3>
           <p v-if="!report.people.length" class="muted">No people.</p>
           <div v-else class="summary-wrap"><table>
-            <thead><tr><th>Name</th><th>Present</th><th>Days in range</th><th>Attendance</th></tr></thead>
+            <thead><tr><th>Name</th><th>Present</th><th class="hide-sm">Days in range</th><th>Attendance</th></tr></thead>
             <tbody>
               <tr v-for="p in report.people" :key="p.id">
-                <td>{{ p.name }}</td><td>{{ p.present }}</td><td>{{ report.days }}</td>
+                <td>{{ p.name }}</td><td>{{ p.present }}<span class="show-sm muted">/{{ report.days }}</span></td><td class="hide-sm">{{ report.days }}</td>
                 <td><div class="bar"><i :style="{ width: p.percent + '%' }" /></div> {{ p.percent }}%</td>
               </tr>
             </tbody>
@@ -190,7 +191,7 @@ watch([range, selected], load, { deep: true })
 
 <style scoped>
 .layout { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 16px; align-items: start; }
-@media (max-width: 900px) { .layout { grid-template-columns: 1fr; } .list { max-height: 180px; } }
+@media (max-width: 900px) { .layout { grid-template-columns: minmax(0, 1fr); } .list { max-height: 180px; } }
 .list { max-height: 420px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
 .scroll { overflow-x: auto; }
 .bar { display: inline-block; width: 90px; height: 8px; background: #0b1220; border-radius: 4px; vertical-align: middle; margin-right: 6px; }
@@ -201,5 +202,20 @@ watch([range, selected], load, { deep: true })
 .gridtable td.no { background: #3b1219; }
 .gridtable th.today { color: var(--acc); }
 .summary-wrap { overflow-x: auto; }
+.show-sm { display: none; }
+@media (max-width: 640px) { .hide-sm { display: none; } .show-sm { display: inline; } .bar { width: 60px; } }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.seg { display: inline-flex; padding: 3px; border-radius: 12px; border: 1px solid var(--line); background: #071a1c; }
+.seg button { background: transparent; color: var(--muted); padding: 7px 14px; border-radius: 9px; }
+.seg button.on { background: linear-gradient(180deg, #5eead4, #14b8a6); color: #042f2e; }
+.nav { display: flex; align-items: center; gap: 8px; }
+.nav b { min-width: 120px; text-align: center; white-space: nowrap; }
+.nav.dates input { min-width: 0; }
+.csv { margin-left: auto; }
+@media (max-width: 640px) {
+  .seg { display: flex; width: 100%; } .seg button { flex: 1; padding: 8px 4px; }
+  .nav { width: 100%; justify-content: space-between; } .nav.dates input { flex: 1; }
+  .csv { width: 100%; margin-left: 0; }
+}
 @media (max-width: 640px) { .panel .row > button { padding: 7px 10px; font-size: 13px; } }
 </style>
