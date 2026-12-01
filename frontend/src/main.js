@@ -1,0 +1,24 @@
+import { createApp } from 'vue'
+import { createRouter, createWebHistory } from 'vue-router'
+import App from './App.vue'
+import { auth } from './api'
+import './style.css'
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes: [
+    { path: '/login', component: () => import('./views/Login.vue'), meta: { public: true } },
+    { path: '/', redirect: '/dashboard' },
+    { path: '/dashboard', component: () => import('./views/Dashboard.vue') },
+    { path: '/detect', component: () => import('./views/Detect.vue') },
+    { path: '/register', component: () => import('./views/Register.vue') },
+    { path: '/attendance', component: () => import('./views/Attendance.vue') },
+    { path: '/:pathMatch(.*)*', redirect: '/dashboard' },
+  ],
+})
+router.beforeEach((to) => {
+  if (!to.meta.public && !auth.token) return '/login'
+  if (to.path === '/login' && auth.token) return '/dashboard'
+})
+
+createApp(App).use(router).mount('#app')

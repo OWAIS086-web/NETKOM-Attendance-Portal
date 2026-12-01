@@ -1,0 +1,24 @@
+:root { --bg:#061416; --panel:#0c2224; --line:#1d4644; --text:#e6fffb; --muted:#7fa9a5; --acc:#2dd4bf; --ok:#22c55e; --bad:#f43f5e; --warn:#f59e0b; }
+* { box-sizing: border-box; }
+body { margin:0; font-family: "Segoe UI", system-ui, sans-serif; color:var(--text);
+  background: radial-gradient(ellipse at 50% -10%, #0f3b3a 0%, var(--bg) 55%) fixed; min-height: 100vh; }
+h1,h2,h3 { margin: 0 0 12px; }
+h2 { color: #ccfbf1; }
+a { color: var(--acc); text-decoration: none; }
+input, select { background:#071a1c; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:9px 12px; font-size:14px; outline: none; }
+input:focus { border-color: var(--acc); box-shadow: 0 0 0 3px rgba(45,212,191,.15); }
+input[type=file] { padding: 7px; }
+input[type=file]::file-selector-button { background: var(--line); color: var(--text); border: 0; border-radius: 6px; padding: 5px 10px; margin-right: 10px; cursor: pointer; }
+button { background: linear-gradient(180deg, #5eead4, #14b8a6); color:#042f2e; border:0; border-radius:10px; padding:9px 16px; font-weight:600; cursor:pointer; }
+button:hover:not(:disabled) { filter: brightness(1.08); }
+button.ghost { background:transparent; color:var(--text); border:1px solid var(--line); }
+button.danger { background:transparent; color:var(--bad); border:1px solid var(--bad); }
+button:disabled { opacity:.5; cursor:not-allowed; }
+.panel { background: linear-gradient(180deg, rgba(12,34,36,.92), rgba(8,26,28,.92)); border:1px solid var(--line); border-radius:16px; padding:18px; margin-bottom:16px; box-shadow: 0 10px 30px rgba(0,0,0,.25); }
+.muted { color:var(--muted); } .ok { color:var(--ok); } .err { color:var(--bad); } .warn { color:var(--warn); }
+.row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+table { border-collapse:collapse; width:100%; font-size:14px; }
+th, td { border-bottom:1px solid var(--line); padding:7px 8px; text-align:left; }
+th { color: var(--muted); font-weight: 600; }
+.badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
+.badge.ok { background:#14532d; color:#86efac; } .badge.bad { background:#4c0519; color:#fda4af; } .badge.info { background:#134e4a; color:#99f6e4; }
