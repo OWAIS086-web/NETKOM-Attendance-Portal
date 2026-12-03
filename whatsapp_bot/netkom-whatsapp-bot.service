@@ -1,0 +1,15 @@
+[Unit]
+Description=NETKOM WhatsApp attendance bot
+After=network-online.target
+
+[Service]
+User=attendancebot
+WorkingDirectory=/opt/netkom/whatsapp_bot
+ExecStart=/opt/netkom/whatsapp_bot/.venv/bin/python -m bot
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

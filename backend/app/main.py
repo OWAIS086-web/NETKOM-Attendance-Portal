@@ -3,7 +3,7 @@ import io
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -18,6 +18,7 @@ from fastapi.responses import Response
 
 from .db import Attendance, Base, Embedding, Person, PersonPhoto, SessionLocal, User, engine, get_db
 from .pipeline import analyze, faces, read_image
+from . import whatsapp_ctl
 from .security import create_token, current_hr, hash_password, hr_or_device, verify_password
 
 
@@ -31,10 +32,13 @@ async def lifespan(_):
                 db.commit()
             except IntegrityError:  # another worker created it first
                 db.rollback()
+    whatsapp_ctl.autostart()
     yield
+    whatsapp_ctl.stop_bot()
 
 
 app = FastAPI(title="NETKOM Attendance Portal API", lifespan=lifespan)
+app.include_router(whatsapp_ctl.router)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"],
                    allow_headers=["*"])
 
@@ -207,13 +211,29 @@ async def analyze_image(mark_attendance: bool = Form(False), file: UploadFile = 
 
 
 @app.post("/api/attendance/mark")
-async def attendance_mark(file: UploadFile = File(...), db: Session = Depends(get_db),
-                          caller: str = Depends(hr_or_device)):
+async def attendance_mark(request: Request, file: UploadFile = File(...), db: Session = Depends(get_db),
+                          caller: str = Depends(hr_or_device), x_source: str | None = Header(default=None)):
     """Send an image; every recognised person in it is marked present today.
-    Auth: HR bearer token, or X-API-Key header for devices."""
+    Auth: HR bearer token, or X-API-Key header for devices.
+    Devices may send X-Source (e.g. a device name or WhatsApp number) to be shown as the
+    record's source; otherwise the caller's IP address is stored."""
     img = await read_image(file)
     result = await run_in_threadpool(analyze, img, db)
-    return attach_attendance(result, db, "device" if caller == "device" else "image")
+    if caller != "device":
+        source = "image"
+    else:
+        source = "".join(c for c in (x_source or "") if c.isprintable()).strip()[:20] \
+            or (request.client.host if request.client else "") or "device"
+    return attach_attendance(result, db, source)
+
+
+@app.post("/api/attendance/verify")
+async def attendance_verify(file: UploadFile = File(...), db: Session = Depends(get_db),
+                            caller: str = Depends(hr_or_device)):
+    """Same recognition as /api/attendance/mark but records nothing. Lets integrations
+    (e.g. the WhatsApp bot) check who is in the image before calling mark."""
+    img = await read_image(file)
+    return await run_in_threadpool(analyze, img, db)
 
 
 class ManualIn(BaseModel):
@@ -298,3 +318,4 @@ def attendance_csv(start: date, end: date, person_ids: str | None = Query(None),
     buf.seek(0)
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="attendance_{start}_{end}.csv"'})
+

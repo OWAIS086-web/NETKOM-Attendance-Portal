@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
-import { api, ymd } from '../api'
+import { api, ymd, sourceLabel } from '../api'
 
 const people = ref([])
 const selected = ref([])          // empty = everyone
@@ -179,7 +179,7 @@ watch([range, selected], load, { deep: true })
             <thead><tr><th>Date</th><th>Check-in</th><th>Source</th><th>Helmet · Jacket · Shirt · Shoes</th></tr></thead>
             <tbody>
               <tr v-for="r in single.records" :key="r.day">
-                <td>{{ r.day }}</td><td>{{ r.check_in.slice(11, 16) }}</td><td>{{ r.source }}</td><td>{{ ppeText(r.ppe) }}</td>
+                <td>{{ r.day }}</td><td>{{ r.check_in.slice(11, 16) }}</td><td>{{ sourceLabel(r.source) }}</td><td>{{ ppeText(r.ppe) }}</td>
               </tr>
             </tbody>
           </table></div>

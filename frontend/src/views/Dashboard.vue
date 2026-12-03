@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { api, auth } from '../api'
+import { api, auth, sourceLabel } from '../api'
 
 const d = ref(null)
 const error = ref('')
@@ -70,7 +70,7 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
       <p v-if="!d.recent.length" class="muted">No one has been marked present today yet.</p>
       <div v-for="(r, i) in d.recent" :key="r.person_id" class="checkin" :style="{ animationDelay: i * 60 + 'ms' }">
         <div class="dot" :class="ppeOk(r.ppe) ? 'good' : 'bad'" />
-        <div class="who"><b>{{ r.name }}</b><span class="muted">{{ r.check_in.slice(11, 16) }} · {{ r.source }}</span></div>
+        <div class="who"><b>{{ r.name }}</b><span class="muted">{{ r.check_in.slice(11, 16) }} · {{ sourceLabel(r.source) }}</span></div>
         <span class="badge" :class="ppeOk(r.ppe) ? 'ok' : 'bad'">{{ ppeOk(r.ppe) ? 'PPE complete' : r.ppe ? 'PPE missing' : 'Manual' }}</span>
       </div>
     </section>

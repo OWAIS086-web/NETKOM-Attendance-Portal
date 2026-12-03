@@ -1,0 +1,6 @@
+.venv/
+data/
+.env
+employees.csv
+__pycache__/
+.pytest_cache/

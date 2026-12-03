@@ -1,0 +1,199 @@
+import time
+
+from tests.conftest import JPEG, PID, make_msg, temp_files
+
+
+def test_happy_path_verifies_then_marks(handler, backend, cfg):
+    assert handler.handle(make_msg(handler)) == "marked"
+    assert backend.calls == ["/api/attendance/verify", "/api/attendance/mark"]
+    assert "Attendance marked for Ali" in handler.replies[0]
+    assert "helmet" in handler.replies[0]
+    assert temp_files(cfg) == []
+
+
+def test_caption_name_is_not_trusted(handler, backend):
+    # caption says "Sara" but sender is Ali; recognized face is Sara (id 8) -> rejected, never marked
+    backend.verify_person = 8
+    assert handler.handle(make_msg(handler, caption="I am Sara")) == "mismatch"
+    assert "/api/attendance/mark" not in backend.calls
+    assert "does not match" in handler.replies[0]
+
+
+def test_unknown_face_not_marked(handler, backend):
+    backend.verify_person = None
+    assert handler.handle(make_msg(handler)) == "unknown_face"
+    assert "/api/attendance/mark" not in backend.calls
+
+
+def test_no_face_and_multiple_faces(handler, backend):
+    backend.faces = 0
+    assert handler.handle(make_msg(handler)) == "no_face"
+    backend.faces = 2
+    assert handler.handle(make_msg(handler, data=JPEG + b"1")) == "multiple_faces"
+    assert "/api/attendance/mark" not in backend.calls
+
+
+def test_unauthorized_sender_silent_and_no_api_call(handler, backend):
+    assert handler.handle(make_msg(handler, phone="15550001111")) == "unauthorized"
+    assert handler.handle(make_msg(handler, phone=None)) == "unauthorized"
+    assert backend.calls == [] and handler.replies == []
+
+
+def test_unauthorized_reply_when_enabled(handler, cfg):
+    object.__setattr__(cfg, "reply_to_unauthorized", True)
+    handler.handle(make_msg(handler, phone="15550001111"))
+    assert len(handler.replies) == 1
+
+
+def test_duplicate_message_id(handler, backend):
+    m = make_msg(handler)
+    assert handler.handle(m) == "marked"
+    assert handler.handle(m) == "duplicate"
+    assert backend.calls.count("/api/attendance/mark") == 1
+
+
+def test_replayed_image_rejected(handler, backend):
+    assert handler.handle(make_msg(handler)) == "marked"
+    assert handler.handle(make_msg(handler)) == "replay"
+    assert backend.calls.count("/api/attendance/verify") == 1
+
+
+def test_already_marked_today(handler, backend):
+    backend.newly = False
+    assert handler.handle(make_msg(handler)) == "already_marked"
+    assert "already marked" in handler.replies[0]
+
+
+def test_invalid_type_and_size(handler, backend, cfg):
+    assert handler.handle(make_msg(handler, data=b"%PDF-1.4 not an image")) == "invalid_image"
+    big = JPEG + b"0" * (2 * 1024 * 1024)
+    assert handler.handle(make_msg(handler, data=big, declared_size=0)) == "invalid_image"
+    assert handler.handle(make_msg(handler, data=JPEG, declared_size=10**9)) == "too_large"
+    assert backend.calls == [] and temp_files(cfg) == []
+
+
+def test_groups_own_messages_ignored(handler, backend):
+    assert handler.handle(make_msg(handler, is_group=True)) == "ignored"
+    assert handler.handle(make_msg(handler, from_me=True)) == "ignored"
+    assert backend.calls == []
+
+
+def test_stale_and_forwarded(handler, backend):
+    assert handler.handle(make_msg(handler, timestamp=time.time() - 3600)) == "stale"
+    assert handler.handle(make_msg(handler, is_forwarded=True)) == "forwarded"
+    assert backend.calls == []
+
+
+def test_rate_limit(handler, backend):
+    results = [handler.handle(make_msg(handler, data=JPEG + bytes([i]))) for i in range(5)]
+    assert results[:3] == ["marked"] * 3 and results[3:] == ["rate_limited"] * 2
+
+
+def test_backend_5xx_is_retried_then_reported(handler, backend, cfg, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    backend.fail_verify = 503
+    assert handler.handle(make_msg(handler)) == "api_error"
+    assert backend.calls.count("/api/attendance/verify") == 2  # 1 try + 1 retry
+    assert temp_files(cfg) == []
+
+
+def test_bad_api_key_reported(handler, backend):
+    backend.fail_verify = 401
+    assert handler.handle(make_msg(handler)) == "api_auth"
+    assert "misconfigured" in handler.replies[0]
+
+
+def test_mark_response_must_confirm_only_sender(handler, backend):
+    backend.mark_entries = [{"person_id": 99, "name": "Other", "newly_marked": True, "check_in": "2025-01-02T08:30:00"}]
+    assert handler.handle(make_msg(handler)) == "unconfirmed"
+    assert "marked for" not in handler.replies[0]
+
+
+def test_download_failure_and_reply_failure(handler, backend, cfg):
+    def boom():
+        raise RuntimeError("net")
+    assert handler.handle(make_msg(handler, download=boom)) == "download_failed"
+
+    def bad_reply(_):
+        raise RuntimeError("send failed")
+    assert handler.handle(make_msg(handler, reply=bad_reply, data=JPEG + b"z")) == "marked"
+
+
+from bot.handler import IncomingText
+
+
+def text_msg(handler, text, phone="923001234567", **kw):
+    d = dict(msg_id=f"t{time.time_ns()}", sender_phone=phone, text=text, is_group=False, from_me=False,
+             reply=handler.replies.append)
+    d.update(kw)
+    return IncomingText(**d)
+
+
+def test_greeting_uses_registered_name_and_asks_for_selfie(handler):
+    assert handler.handle_text(text_msg(handler, "Hi")) == "greeted"
+    assert "Ali" in handler.replies[0] and "selfie" in handler.replies[0]
+    assert handler.handle_text(text_msg(handler, "attendance")) == "prompted"
+    assert handler.handle_text(text_msg(handler, "blah blah")) == "hint"
+
+
+def test_text_from_unregistered_number(handler, cfg):
+    assert handler.handle_text(text_msg(handler, "hi", phone="15550001111")) == "unauthorized"
+    assert handler.replies == []
+    object.__setattr__(cfg, "reply_to_unauthorized", True)
+    handler.handle_text(text_msg(handler, "hi", phone="15550001111"))
+    assert "not registered" in handler.replies[0]
+
+
+def test_text_ignored_cases_and_duplicates(handler):
+    assert handler.handle_text(text_msg(handler, "hi", is_group=True)) == "ignored"
+    m = text_msg(handler, "hi")
+    handler.handle_text(m)
+    assert handler.handle_text(m) == "duplicate"
+
+
+def test_typing_and_read_receipts_around_image(handler, backend):
+    events = []
+    m = make_msg(handler, read=lambda: events.append("read"), typing=lambda on: events.append(("typing", on)))
+    assert handler.handle(m) == "marked"
+    assert events == ["read", ("typing", True), ("typing", False)]
+
+
+def test_cosmetic_failures_do_not_block_attendance(handler, backend):
+    def boom(*_):
+        raise RuntimeError("presence failed")
+    assert handler.handle(make_msg(handler, read=boom, typing=boom)) == "marked"
+
+
+def test_extra_unrecognized_faces_are_ignored(handler, backend):
+    backend.extra_unknown = 1   # e.g. a false detection or a stranger in the background
+    assert handler.handle(make_msg(handler)) == "marked"
+    assert backend.calls == ["/api/attendance/verify", "/api/attendance/mark"]
+
+
+def test_only_unrecognized_faces_rejected(handler, backend):
+    backend.faces, backend.extra_unknown, backend.verify_person = 0, 2, None
+    assert handler.handle(make_msg(handler)) == "unknown_face"
+    backend.faces, backend.extra_unknown, backend.verify_person = 1, 0, None
+    assert handler.handle(make_msg(handler, data=JPEG + b"q")) == "unknown_face"
+
+
+def test_other_registered_employee_in_photo_rejected(handler, backend):
+    # two known faces (sender + colleague): /mark would record both, so refuse
+    backend.faces = 2
+    assert handler.handle(make_msg(handler)) == "multiple_faces"
+    assert "/api/attendance/mark" not in backend.calls
+
+
+def test_rate_limited_attempts_do_not_extend_the_block(handler, backend):
+    for i in range(3):
+        assert handler.handle(make_msg(handler, data=JPEG + bytes([i, 1]))) == "marked"
+    for i in range(10):  # hammering while blocked
+        assert handler.handle(make_msg(handler, data=JPEG + bytes([i, 2]))) == "rate_limited"
+    # blocked attempts are not counted, so only the 3 real ones are in the window
+    assert handler.state.recent_count("923001234567") == 3
+
+
+def test_mark_sends_whatsapp_number_as_source(handler, backend):
+    assert handler.handle(make_msg(handler)) == "marked"
+    assert backend.sources == ["WA +923001234567"]
+    assert len("WA +923001234567") <= 20   # fits the attendance.source column (VARCHAR 20)

@@ -42,9 +42,13 @@ export const api = {
   del: async (url) => (await request(url, { method: 'DELETE' })).json(),
   json: async (url, body) =>
     (await request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json(),
+  put: async (url, body) =>
+    (await request(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json(),
   form: async (url, fd) => (await request(url, { method: 'POST', body: fd })).json(),
   blob: async (url) => (await request(url)).blob(),
 }
 
+// Where an attendance record came from: a WhatsApp number, a device name or an IP address.
+export const sourceLabel = (s) => (s && s.startsWith('WA ') ? 'WhatsApp ' + s.slice(3) : s === 'image' ? 'Web upload' : s === 'manual' ? 'Manual (HR)' : s || '')
 export const ymd = (d) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`

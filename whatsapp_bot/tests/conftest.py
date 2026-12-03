@@ -1,0 +1,85 @@
+import json
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+from bot.api_client import AttendanceApi
+from bot.config import Config
+from bot.employees import EmployeeDirectory
+from bot.handler import AttendanceHandler, IncomingImage
+from bot.state import StateStore
+
+JPEG = b"\xff\xd8\xff\xe0" + b"0" * 200
+PHONE = "923001234567"
+PID = 7
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    (tmp_path / "e.csv").write_text(f"phone,person_id,name\n+{PHONE},{PID},Ali\n923009999999,8,Sara\n")
+    return Config(api_base_url="http://localhost:8000", api_key="k", employees_file=tmp_path / "e.csv",
+                  data_dir=tmp_path, max_image_bytes=1024 * 1024, max_images_per_hour=3, reply_to_unauthorized=False)
+
+
+class FakeBackend:
+    """Mocks /verify and /mark. Records calls so tests can assert nothing is marked wrongly."""
+    def __init__(self):
+        self.verify_person = PID
+        self.faces = 1
+        self.extra_unknown = 0
+        self.newly = True
+        self.calls = []
+        self.sources = []
+        self.fail_verify = None
+        self.mark_entries = None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append(request.url.path)
+        assert request.headers["x-api-key"] == "k"
+        assert b"filename=" in request.content
+        if request.url.path.endswith("/verify"):
+            if self.fail_verify:
+                return httpx.Response(self.fail_verify)
+            faces = [{"person_id": self.verify_person, "known": self.verify_person is not None,
+                      "name": "x", "score": .9}] * self.faces
+            faces += [{"person_id": None, "known": False, "score": .1}] * self.extra_unknown
+            return httpx.Response(200, json={"faces": faces, "people": []})
+        self.sources.append(request.headers.get('x-source'))
+        entries = self.mark_entries if self.mark_entries is not None else [
+            {"person_id": PID, "name": "Ali", "newly_marked": self.newly, "check_in": "2025-01-02T08:30:00"}]
+        return httpx.Response(200, json={"faces": [], "attendance": entries,
+                                         "people": [{"person_id": PID, "ppe": {"helmet": False, "blue_shirt": True}}]})
+
+
+@pytest.fixture
+def backend():
+    return FakeBackend()
+
+
+@pytest.fixture
+def handler(cfg, backend):
+    client = httpx.Client(base_url=cfg.api_base_url, headers={"X-API-Key": "k"},
+                          transport=httpx.MockTransport(backend))
+    api = AttendanceApi(cfg.api_base_url, "k", retries=1, client=client)
+    h = AttendanceHandler(cfg, EmployeeDirectory.from_csv(cfg.employees_file), api, StateStore(cfg.state_db))
+    h.replies = []
+    return h
+
+
+_n = 0
+
+
+def make_msg(handler, data=JPEG, phone=PHONE, **kw):
+    global _n
+    _n += 1
+    d = dict(msg_id=f"m{_n}", sender_phone=phone, timestamp=time.time(), is_group=False, from_me=False,
+             is_forwarded=False, declared_size=len(data), caption="I am Sara",
+             download=lambda: data, reply=handler.replies.append)
+    d.update(kw)
+    return IncomingImage(**d)
+
+
+def temp_files(cfg):
+    return list(cfg.temp_dir.glob("*")) if cfg.temp_dir.exists() else []
