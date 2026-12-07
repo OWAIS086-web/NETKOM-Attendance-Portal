@@ -70,7 +70,12 @@ def stop_bot() -> None:
     global _proc
     with _lock:
         if _running():
-            _proc.terminate()
+            if os.name == "nt":
+                # The venv python.exe is a launcher; kill the whole tree or the real bot keeps running.
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(_proc.pid)],
+                               capture_output=True, check=False)
+            else:
+                _proc.terminate()
             try:
                 _proc.wait(10)
             except subprocess.TimeoutExpired:
@@ -129,7 +134,12 @@ def stop(_=Depends(current_hr)):
 def _forget_session() -> None:
     stop_bot()
     for f in list(DATA.glob("whatsapp_session*")) + [DATA / "login_qr.png"]:
-        f.unlink(missing_ok=True)
+        for _ in range(10):  # the OS may take a moment to release the file after the bot exits
+            try:
+                f.unlink(missing_ok=True)
+                break
+            except PermissionError:
+                time.sleep(0.5)
 
 
 @router.post("/reset")
