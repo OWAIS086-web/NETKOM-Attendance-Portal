@@ -158,7 +158,11 @@ class PPEService:
         H, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
         blue = (H >= 85) & (H <= 130) & (S >= 80) & (V >= 60)  # includes cyan/teal
         skin = (H <= 22) & (S >= 30) & (S <= 170) & (V >= 70)
-        valid = region & ~skin
+        # Pixels that can never be the shirt. With a harness and gloves on top of a vest, the
+        # shirt only shows on the sleeves; without this, straps/gloves/vest edges outvote it.
+        hivis = (H >= 20) & (H <= 50) & (S >= 100) & (V >= 120)   # vest parts outside its box
+        black = V < 45                                             # straps, gloves, shadows
+        valid = region & ~skin & ~hivis & ~black
         n = int(valid.sum())
         if n < 0.02 * w * h:
             return False
