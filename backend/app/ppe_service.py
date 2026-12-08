@@ -40,12 +40,21 @@ FEET_SKIN_MAX = float(os.getenv("FEET_SKIN_MAX", "0.12"))
 NO_SHOES_STRONG = 0.5   # a "no_shoes" this confident always fails
 
 
-def feet_region(img_shape, box):
-    """Bottom of the person box, a bit wider; None if the feet are cut off by the image edge."""
+FULL_BODY_ASPECT = 1.8      # a standing person's box is much taller than wide
+FULL_BODY_FACES = 5.0       # ... and several face-heights tall (a passport photo is ~2)
+
+
+def feet_region(img_shape, box, face_h=None):
+    """Bottom of the person box, a bit wider. None unless the box is a whole standing body
+    with the feet inside the image: a head-and-shoulders photo must never count as 'feet'."""
     H, W = img_shape[:2]
     x1, y1, x2, y2 = box
     h, w = y2 - y1, x2 - x1
     if h < 60 or y2 >= H - 3:
+        return None
+    if h < FULL_BODY_ASPECT * w:
+        return None
+    if face_h and h < FULL_BODY_FACES * face_h:
         return None
     return (int(max(0, x1 - 0.15 * w)), int(max(0, y2 - 0.22 * h)),
             int(min(W, x2 + 0.15 * w)), int(min(H, y2 + 0.04 * h)))
@@ -173,7 +182,7 @@ class PPEService:
         white = (S <= 45) & (V >= 170)
         return float((coloured | white).mean()) >= 0.40
 
-    def analyze(self, img, people):
+    def analyze(self, img, people, face_heights=None):
         """people: [(box, mask)] -> [{'helmet','safety_shoes','safety_jacket','blue_shirt'}]"""
         if not people:
             return []
@@ -211,7 +220,7 @@ class PPEService:
             hat, nohat = g("hat", "helmet"), g("nohat", "no_helmet")
             vest, novest = g("vest"), g("novest")
             shoes, noshoes = g("shoes"), g("no_shoes")
-            region = feet_region(img.shape, box)
+            region = feet_region(img.shape, box, (face_heights or {}).get(i))
             skin = 1.0
             if region is not None and not shoes_ok(shoes, noshoes):
                 fx1, fy1, fx2, fy2 = region

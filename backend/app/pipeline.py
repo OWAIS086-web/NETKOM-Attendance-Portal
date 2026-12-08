@@ -106,7 +106,8 @@ def analyze(img, db: Session):
             face_of[pi], body_of[fi] = fi, pi
             estimated.add(pi)
 
-    checks = ppe.analyze(img, people)
+    face_heights = {pi: float(found[fi][3]) for pi, fi in face_of.items()}
+    checks = ppe.analyze(img, people, face_heights)
     out_people, out_faces = [], []
     for fi, f in enumerate(found):
         pid, name, score = ids[fi]

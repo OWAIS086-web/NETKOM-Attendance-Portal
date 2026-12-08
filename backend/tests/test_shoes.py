@@ -25,6 +25,15 @@ def test_feet_region_requires_feet_inside_image():
     assert feet_region((1000, 400), (100, 100, 200, 140)) is None    # person too small
 
 
+def test_passport_photo_has_no_feet():
+    # head-and-shoulders box (wider than tall-ish) inside a passport scan: not a body
+    assert feet_region((560, 420), (20, 90, 290, 465)) is None
+    # tall box but only ~2 face-heights tall: still a portrait, not a standing person
+    assert feet_region((1000, 400), (100, 100, 200, 400), face_h=150) is None
+    # standing person: box ~7 face-heights tall
+    assert feet_region((1000, 400), (100, 100, 200, 900), face_h=110) is not None
+
+
 def _bgr(rgb):
     return np.full((40, 60, 3), rgb[::-1], np.uint8)
 
