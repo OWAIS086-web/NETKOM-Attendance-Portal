@@ -11,7 +11,9 @@ onMounted(async () => {
 })
 
 const rate = computed(() => (d.value?.total_people ? Math.round((100 * d.value.present_today) / d.value.total_people) : 0))
-const ppeRate = computed(() => (d.value?.present_today ? Math.round((100 * d.value.ppe_compliant_today) / d.value.present_today) : 0))
+// PPE applies to site workers only; office workers are face-only.
+const sitePresent = computed(() => d.value?.site_present_today ?? d.value?.present_today ?? 0)
+const ppeRate = computed(() => (sitePresent.value ? Math.round((100 * d.value.ppe_compliant_today) / sitePresent.value) : 0))
 const maxDay = computed(() => Math.max(1, ...(d.value?.last_7_days || []).map((x) => x.count)))
 const greeting = (() => { const h = new Date().getHours(); return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening' })()
 const CIRC = 2 * Math.PI * 42
@@ -37,7 +39,7 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
       <div class="stat panel" style="--i: 0"><small>Registered staff</small><b>{{ d.total_people }}</b><span class="muted">face profiles</span></div>
       <div class="stat panel" style="--i: 1"><small>Present today</small><b class="ok">{{ d.present_today }}</b><span class="muted">{{ rate }}% of staff</span></div>
       <div class="stat panel" style="--i: 2"><small>Absent today</small><b class="err">{{ d.absent_today }}</b><span class="muted">not yet scanned</span></div>
-      <div class="stat panel" style="--i: 3"><small>Full PPE today</small><b class="acc">{{ d.ppe_compliant_today }}</b><span class="muted">{{ ppeRate }}% of present</span></div>
+      <div class="stat panel" style="--i: 3"><small>Full PPE today</small><b class="acc">{{ d.ppe_compliant_today }}</b><span class="muted">{{ sitePresent ? ppeRate + '% of ' + sitePresent + ' on site' : 'no site workers today' }}</span></div>
     </section>
 
     <section class="grid2">
@@ -69,9 +71,10 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
       <div class="row" style="justify-content: space-between"><h3>Today's check-ins</h3><router-link to="/attendance">View all records →</router-link></div>
       <p v-if="!d.recent.length" class="muted">No one has been marked present today yet.</p>
       <div v-for="(r, i) in d.recent" :key="r.person_id" class="checkin" :style="{ animationDelay: i * 60 + 'ms' }">
-        <div class="dot" :class="ppeOk(r.ppe) ? 'good' : 'bad'" />
+        <div class="dot" :class="r.work_location === 'inside' || ppeOk(r.ppe) ? 'good' : 'bad'" />
         <div class="who"><b>{{ r.name }}</b><span class="muted">{{ r.check_in.slice(11, 16) }} · {{ sourceLabel(r.source) }}</span></div>
-        <span class="badge" :class="ppeOk(r.ppe) ? 'ok' : 'bad'">{{ ppeOk(r.ppe) ? 'PPE complete' : r.ppe ? 'PPE missing' : 'Manual' }}</span>
+        <span v-if="r.work_location === 'inside'" class="badge info">Office</span>
+        <span v-else class="badge" :class="ppeOk(r.ppe) ? 'ok' : 'bad'">{{ ppeOk(r.ppe) ? 'PPE complete' : r.ppe ? 'PPE missing' : 'Manual' }}</span>
       </div>
     </section>
   </template>

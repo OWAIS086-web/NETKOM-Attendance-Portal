@@ -72,7 +72,7 @@ const marked = computed(() => result.value?.attendance || [])
 <template>
   <div class="panel">
     <h2>Detect &amp; mark attendance</h2>
-    <p class="muted">Upload one image with one or many people. Everyone is identified and checked for PPE.</p>
+    <p class="muted">Upload one image with one or many people. Everyone is identified by face; site workers are also checked for PPE (office workers are face only).</p>
     
 
     <div class="row controls">
@@ -95,9 +95,12 @@ const marked = computed(() => result.value?.attendance || [])
         <div v-for="(p, i) in result.people" :key="'p' + i" class="pbox reveal" :class="p.compliant ? 'good' : 'bad'"
              :style="{ ...boxStyle(p.box), animationDelay: i * 120 + 'ms' }">
           <span class="name" :class="{ known: p.known }">{{ p.name || 'Person ' + (i + 1) }}</span>
-          <span v-for="c in PPE" :key="c.key" class="chip" :class="p.ppe[c.key] ? 'ok' : 'no'" :style="{ top: c.at + '%' }">
-            {{ p.ppe[c.key] ? '✔' : '✘' }} {{ c.label }}
-          </span>
+          <template v-if="p.ppe">
+            <span v-for="c in PPE" :key="c.key" class="chip" :class="p.ppe[c.key] ? 'ok' : 'no'" :style="{ top: c.at + '%' }">
+              {{ p.ppe[c.key] ? '✔' : '✘' }} {{ c.label }}
+            </span>
+          </template>
+          <span v-else class="chip ok" style="top: 4%">🏢 Office · face only</span>
         </div>
         <div v-for="(f, i) in result.faces" :key="'f' + i" class="fbox reveal" :class="{ known: f.known }" :style="boxStyle(f.face)" />
       </template>
@@ -109,11 +112,12 @@ const marked = computed(() => result.value?.attendance || [])
         <p v-if="!result.people.length" class="muted">No person found.</p>
         <div v-for="(p, i) in result.people" :key="i" class="person">
           <b>{{ p.name || 'Person ' + (i + 1) + ' (face not visible)' }}</b>
-          <span class="badge" :class="p.compliant ? 'ok' : 'bad'">{{ p.compliant ? 'PPE complete' : 'PPE missing' }}</span>
+          <span v-if="!p.ppe" class="badge info">Office worker · PPE not required</span>
+          <span v-else class="badge" :class="p.compliant ? 'ok' : 'bad'">{{ p.compliant ? 'PPE complete' : 'PPE missing' }}</span>
           <span v-if="p.attendance" class="badge info">
             {{ p.attendance.newly_marked ? 'Marked present ' : 'Already marked ' }}{{ p.attendance.check_in.slice(11, 16) }}
           </span>
-          <div class="ppe">
+          <div v-if="p.ppe" class="ppe">
             <span v-for="c in PPE" :key="c.key" :class="p.ppe[c.key] ? 'ok' : 'err'">{{ p.ppe[c.key] ? '✔' : '✘' }} {{ c.label }}</span>
           </div>
         </div>

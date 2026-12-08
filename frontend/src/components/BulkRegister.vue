@@ -10,6 +10,7 @@ const report = ref(null)
 const filter = ref('all')
 const zipInput = ref(null)
 const dirInput = ref(null)
+const location = ref('inside')
 
 const IMG = /\.(jpe?g|png|webp)$/i
 function pick(e) {
@@ -31,6 +32,7 @@ async function upload() {
   try {
     const fd = new FormData()
     for (const f of files.value) fd.append('files', f, f.name)
+    fd.append('work_location', location.value)
     report.value = await api.form('/api/register/bulk', fd)
     filter.value = report.value.summary.failed ? 'failed' : 'all'
     files.value = []
@@ -57,6 +59,12 @@ async function upload() {
       <input ref="zipInput" type="file" accept=".zip,image/*" multiple hidden @change="pick" />
       <input ref="dirInput" type="file" webkitdirectory directory multiple hidden @change="pick" />
       <span v-if="files.length" class="muted">{{ files.length }} file{{ files.length > 1 ? 's' : '' }} · {{ totalMB }} MB</span>
+      <label class="muted">Everyone in this upload works at
+        <select v-model="location" :disabled="busy">
+          <option value="inside">Office (face only)</option>
+          <option value="outside">Site (face + PPE)</option>
+        </select>
+      </label>
       <button :disabled="busy || !files.length" @click="upload">
         <template v-if="busy"><span class="spin" /> Registering… this can take a few minutes</template>
         <template v-else>Register all</template>
