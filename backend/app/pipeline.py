@@ -5,7 +5,6 @@ from fastapi import HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from .config import MAX_IMAGE_BYTES, MAX_SIDE
-from .db import Person
 from .face_service import FaceService
 from .ppe_service import PPEService
 
@@ -107,21 +106,8 @@ def analyze(img, db: Session):
             face_of[pi], body_of[fi] = fi, pi
             estimated.add(pi)
 
-    # Office ("inside") workers: face only, no PPE. Site workers, unknown faces and people
-    # without a visible face keep the PPE check.
-    known_ids = {ids[fi][0] for fi in face_of.values() if ids[fi][0] is not None}
-    location = dict(db.query(Person.id, Person.work_location).filter(Person.id.in_(known_ids))) if known_ids else {}
-
-    def needs_ppe(pi):
-        fi = face_of.get(pi)
-        pid = ids[fi][0] if fi is not None else None
-        return pid is None or location.get(pid) != "inside"
-
     face_heights = {pi: float(found[fi][3]) for pi, fi in face_of.items()}
-    if any(needs_ppe(pi) for pi in range(len(people))):
-        checks = ppe.analyze(img, people, face_heights)   # all people, so PPE is assigned to the right one
-    else:
-        checks = [None] * len(people)                      # everyone is office staff: skip the PPE models
+    checks = ppe.analyze(img, people, face_heights)
     out_people, out_faces = [], []
     for fi, f in enumerate(found):
         pid, name, score = ids[fi]
@@ -131,13 +117,9 @@ def analyze(img, db: Session):
     for pi, (box, _) in enumerate(people):
         fi = face_of.get(pi)
         pid, name = (ids[fi][0], ids[fi][1]) if fi is not None else (None, None)
-        required = needs_ppe(pi)
-        ppe_result = checks[pi] if required else None
-        out_people.append({"box": box, "ppe": ppe_result, "person_id": pid,
+        out_people.append({"box": box, "ppe": checks[pi], "person_id": pid,
                            "name": name or ("Unknown" if fi is not None else None),
                            "known": pid is not None, "face": fi,
                            "estimated": pi in estimated,
-                           "work_location": location.get(pid, "outside") if pid is not None else None,
-                           "ppe_required": required,
-                           "compliant": True if not required else all(ppe_result.values())})
+                           "compliant": all(checks[pi].values())})
     return {"width": W, "height": H, "faces": out_faces, "people": out_people}

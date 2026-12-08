@@ -16,8 +16,7 @@ from .config import CORS_ORIGINS, HR_PASSWORD, HR_USERNAME
 import cv2
 from fastapi.responses import Response
 
-from .db import (WORK_LOCATIONS, Attendance, Base, Embedding, Person, PersonPhoto, SessionLocal, User,
-                 engine, get_db, migrate)
+from .db import Attendance, Base, Embedding, Person, PersonPhoto, SessionLocal, User, engine, get_db
 from .pipeline import analyze, faces, read_image
 from . import whatsapp_ctl
 from .security import create_token, current_hr, hash_password, hr_or_device, verify_password
@@ -26,7 +25,6 @@ from .security import create_token, current_hr, hash_password, hr_or_device, ver
 @asynccontextmanager
 async def lifespan(_):
     Base.metadata.create_all(engine)
-    migrate()
     with SessionLocal() as db:
         if not db.query(User).filter(User.username == HR_USERNAME).first():
             db.add(User(username=HR_USERNAME, password_hash=hash_password(HR_PASSWORD)))
@@ -74,50 +72,12 @@ def me(user: User = Depends(current_hr)):
 # ---------------------------------------------------------------- people
 @app.get("/api/people")
 def list_people(db: Session = Depends(get_db), _=Depends(current_hr)):
-    rows = (db.query(Person.id, Person.name, Person.employee_code, func.count(Embedding.id), Person.created_at,
-                     Person.work_location)
+    rows = (db.query(Person.id, Person.name, Person.employee_code, func.count(Embedding.id), Person.created_at)
             .outerjoin(Embedding, Embedding.person_id == Person.id)
             .group_by(Person.id).order_by(Person.name).all())
     with_photo = {p for (p,) in db.query(PersonPhoto.person_id)}
     return [{"id": i, "name": n, "employee_code": c, "samples": s, "has_photo": i in with_photo,
-             "created_at": t.isoformat(timespec="seconds") if t else None, "work_location": loc}
-            for i, n, c, s, t, loc in rows]
-
-
-def _location(value: str | None) -> str:
-    v = (value or "outside").strip().lower()
-    if v not in WORK_LOCATIONS:
-        raise HTTPException(400, "work_location must be 'inside' (office) or 'outside' (site)")
-    return v
-
-
-class PersonPatch(BaseModel):
-    work_location: str
-
-
-class LocationBulk(BaseModel):
-    person_ids: list[int]
-    work_location: str
-
-
-@app.put("/api/people/work_location")
-def set_locations(body: LocationBulk, db: Session = Depends(get_db), _=Depends(current_hr)):
-    """Set office/site for many people at once (e.g. everyone currently shown in the list)."""
-    loc = _location(body.work_location)
-    n = db.query(Person).filter(Person.id.in_(body.person_ids)).update(
-        {Person.work_location: loc}, synchronize_session=False) if body.person_ids else 0
-    db.commit()
-    return {"updated": n, "work_location": loc}
-
-
-@app.patch("/api/people/{pid}")
-def update_person(pid: int, body: PersonPatch, db: Session = Depends(get_db), _=Depends(current_hr)):
-    person = db.get(Person, pid)
-    if not person:
-        raise HTTPException(404, "Not found")
-    person.work_location = _location(body.work_location)
-    db.commit()
-    return {"id": pid, "work_location": person.work_location}
+             "created_at": t.isoformat(timespec="seconds") if t else None} for i, n, c, s, t in rows]
 
 
 @app.delete("/api/people/{pid}")
@@ -132,10 +92,8 @@ def delete_person(pid: int, db: Session = Depends(get_db), _=Depends(current_hr)
 
 @app.post("/api/register")
 async def register(name: str = Form(...), employee_code: str = Form(""), person_id: int | None = Form(None),
-                   work_location: str | None = Form(None),
                    file: UploadFile = File(...), db: Session = Depends(get_db), _=Depends(current_hr)):
     name = name.strip()
-    location = _location(work_location) if work_location else None
     if not name or len(name) > 100:
         raise HTTPException(400, "Name is required (max 100 chars)")
     img = await read_image(file)
@@ -149,12 +107,9 @@ async def register(name: str = Form(...), employee_code: str = Form(""), person_
     person = db.get(Person, person_id) if person_id else (
         db.query(Person).filter(func.lower(Person.name) == name.lower()).first())
     if person is None:
-        person = Person(name=name, employee_code=employee_code.strip() or None,
-                        work_location=location or "outside")
+        person = Person(name=name, employee_code=employee_code.strip() or None)
         db.add(person)
         db.flush()
-    elif location:
-        person.work_location = location
     db.add(Embedding(person_id=person.id, vec=vec.tobytes()))
     thumb = face_thumbnail(img, found[0])
     if thumb is not None:
@@ -194,22 +149,19 @@ def person_photo(pid: int, db: Session = Depends(get_db), _=Depends(current_hr))
 def dashboard(db: Session = Depends(get_db), _=Depends(current_hr)):
     today = date.today()
     total = db.query(func.count(Person.id)).scalar()
-    todays = (db.query(Attendance, Person.name, Person.work_location).join(Person, Person.id == Attendance.person_id)
+    todays = (db.query(Attendance, Person.name).join(Person, Person.id == Attendance.person_id)
               .filter(Attendance.day == today).order_by(Attendance.check_in.desc()).all())
-    # PPE compliance only counts site workers; office workers do not need PPE.
-    site = [a for a, _, loc in todays if loc != "inside"]
-    compliant = sum(1 for a in site if a.ppe and all(a.ppe.values()))
+    compliant = sum(1 for a, _ in todays if a.ppe and all(a.ppe.values()))
     start = today - timedelta(days=6)
     counts = dict(db.query(Attendance.day, func.count(Attendance.id))
                   .filter(Attendance.day >= start).group_by(Attendance.day).all())
     return {
         "today": today.isoformat(), "total_people": total, "present_today": len(todays),
         "absent_today": max(0, total - len(todays)), "ppe_compliant_today": compliant,
-        "site_present_today": len(site), "office_present_today": len(todays) - len(site),
         "last_7_days": [{"day": (start + timedelta(days=i)).isoformat(),
                          "count": counts.get(start + timedelta(days=i), 0)} for i in range(7)],
         "recent": [{"person_id": a.person_id, "name": n, "check_in": a.check_in.isoformat(timespec="seconds"),
-                    "source": a.source, "ppe": a.ppe, "work_location": loc} for a, n, loc in todays[:8]],
+                    "source": a.source, "ppe": a.ppe} for a, n in todays[:8]],
     }
 
 
@@ -341,8 +293,7 @@ def _report(db: Session, start: date, end: date, ids):
                     "present": len(rs), "days": days,
                     "percent": round(100 * len(rs) / days, 1) if days else 0.0,
                     "records": [{"day": r.day.isoformat(), "check_in": r.check_in.isoformat(timespec="seconds"),
-                                 "source": r.source, "ppe": r.ppe} for r in rs],
-                    "work_location": p.work_location})
+                                 "source": r.source, "ppe": r.ppe} for r in rs]})
     return {"start": start.isoformat(), "end": end.isoformat(), "days": days, "people": out}
 
 
@@ -360,13 +311,12 @@ def attendance_csv(start: date, end: date, person_ids: str | None = Query(None),
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["person_id", "name", "employee_code", "day", "check_in", "source",
-                "helmet", "safety_shoes", "safety_jacket", "blue_shirt", "work_location"])
+                "helmet", "safety_shoes", "safety_jacket", "blue_shirt"])
     for p in rep["people"]:
         for r in p["records"]:
             ppe = r["ppe"] or {}
             w.writerow([p["id"], p["name"], p["employee_code"] or "", r["day"], r["check_in"], r["source"],
-                        *[ppe.get(k, "") for k in ("helmet", "safety_shoes", "safety_jacket", "blue_shirt")],
-                        "office" if p["work_location"] == "inside" else "site"])
+                        *[ppe.get(k, "") for k in ("helmet", "safety_shoes", "safety_jacket", "blue_shirt")]])
     buf.seek(0)
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="attendance_{start}_{end}.csv"'})

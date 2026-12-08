@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
-import { api, LOCATION } from '../api'
+import { api } from '../api'
 import Avatar from '../components/Avatar.vue'
 import BulkRegister from '../components/BulkRegister.vue'
 
@@ -22,26 +22,10 @@ let timer = null
 
 const STAGES = ['Detecting face…', 'Aligning facial landmarks…', 'Extracting biometric face print…', 'Encrypting & saving profile…']
 const step = computed(() => (phase.value === 'done' ? 3 : file.value && name.value.trim() ? 2 : file.value ? 1 : 0))
-const location = ref('inside')           // for the single-person form
-const locFilter = ref('all')             // all | inside | outside
 const filtered = computed(() => people.value.filter((p) =>
-  (locFilter.value === 'all' || p.work_location === locFilter.value) &&
   (p.name + ' ' + (p.employee_code || '')).toLowerCase().includes(search.value.toLowerCase())))
-const officeCount = computed(() => people.value.filter((p) => p.work_location === 'inside').length)
 
 const load = async () => (people.value = await api.get('/api/people'))
-
-async function setLocation(p, loc) {
-  const old = p.work_location
-  p.work_location = loc
-  try { await api.patch(`/api/people/${p.id}`, { work_location: loc }) } catch (e) { p.work_location = old; error.value = e.message }
-}
-async function setShown(loc) {
-  const ids = filtered.value.map((p) => p.id)
-  if (!ids.length || !confirm(`Set ${ids.length} ${ids.length === 1 ? 'person' : 'people'} to ${LOCATION[loc].label}?`)) return
-  await api.put('/api/people/work_location', { person_ids: ids, work_location: loc })
-  await load()
-}
 
 function setFile(f) {
   if (!f || !f.type.startsWith('image/')) return (error.value = 'Please choose an image file.')
@@ -98,7 +82,6 @@ async function save() {
   const fd = new FormData()
   fd.append('name', name.value)
   fd.append('employee_code', code.value)
-  fd.append('work_location', location.value)
   fd.append('file', file.value)
   const started = Date.now()
   try {
@@ -129,7 +112,6 @@ function addPhoto(p) {
   reset()
   name.value = p.name
   code.value = p.employee_code || ''
-  location.value = p.work_location || 'inside'
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 async function remove(p) {
@@ -201,12 +183,6 @@ onBeforeUnmount(() => { clearInterval(timer); if (preview.value) URL.revokeObjec
       <h3>Person details</h3>
       <label class="float"><input ref="nameInput" v-model="name" placeholder=" " maxlength="100" :disabled="phase === 'scanning'" /><span>Full name *</span></label>
       <label class="float"><input v-model="code" placeholder=" " maxlength="50" :disabled="phase === 'scanning'" /><span>Employee code</span></label>
-      <div class="loc-pick" role="radiogroup" aria-label="Work location">
-        <button v-for="(v, k) in LOCATION" :key="k" type="button" class="ghost" :class="{ on: location === k }"
-                :disabled="phase === 'scanning'" @click="location = k">
-          <b>{{ v.label }}</b><small>{{ v.hint }}</small>
-        </button>
-      </div>
       <p class="muted tip">Tip: register 2–3 photos per person (different days or lighting) using the same name. Recognition gets more reliable.</p>
       <template v-if="phase === 'done'">
         <button type="button" class="shine" @click="reset(true); phase = 'idle'">Add another photo of {{ result.name }}</button>
@@ -224,17 +200,6 @@ onBeforeUnmount(() => { clearInterval(timer); if (preview.value) URL.revokeObjec
       <h3>Registered people <span class="count">{{ people.length }}</span></h3>
       <input v-model="search" class="search" placeholder="Search name or code…" />
     </div>
-    <div class="row loc-bar">
-      <div class="seg">
-        <button :class="{ on: locFilter === 'all' }" @click="locFilter = 'all'">All</button>
-        <button :class="{ on: locFilter === 'inside' }" @click="locFilter = 'inside'">Office ({{ officeCount }})</button>
-        <button :class="{ on: locFilter === 'outside' }" @click="locFilter = 'outside'">Site ({{ people.length - officeCount }})</button>
-      </div>
-      <span class="grow" />
-      <span class="muted">Set the {{ filtered.length }} shown to:</span>
-      <button class="ghost small" :disabled="!filtered.length" @click="setShown('inside')">Office</button>
-      <button class="ghost small" :disabled="!filtered.length" @click="setShown('outside')">Site</button>
-    </div>
     <p v-if="!people.length" class="muted">No one registered yet.</p>
     <p v-else-if="!filtered.length" class="muted">No match for “{{ search }}”.</p>
     <transition-group name="card" tag="div" class="cards">
@@ -243,10 +208,6 @@ onBeforeUnmount(() => { clearInterval(timer); if (preview.value) URL.revokeObjec
         <div class="info">
           <b>{{ p.name }}</b>
           <span class="muted">{{ p.employee_code || 'No code' }}</span>
-          <button class="loc-tag" :class="p.work_location" :title="'Click to switch. ' + LOCATION[p.work_location].hint"
-                  @click="setLocation(p, p.work_location === 'inside' ? 'outside' : 'inside')">
-            {{ LOCATION[p.work_location].label }}
-          </button>
           <span class="samples"><i v-for="n in Math.min(p.samples, 5)" :key="n" /> {{ p.samples }} sample{{ p.samples > 1 ? 's' : '' }}</span>
         </div>
         <div class="acts">
@@ -334,21 +295,6 @@ onBeforeUnmount(() => { clearInterval(timer); if (preview.value) URL.revokeObjec
 .samples { font-size: 12px; color: #5eaaa3; display: flex; align-items: center; gap: 3px; }
 .samples i { width: 6px; height: 6px; border-radius: 50%; background: #2dd4bf; }
 .acts { display: flex; flex-direction: column; gap: 6px; }
-.loc-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 4px 0; }
-.loc-pick button { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 8px 10px; }
-.loc-pick button small { color: var(--muted); font-weight: 400; font-size: 11px; }
-.loc-pick button.on { border-color: var(--acc); background: rgba(45,212,191,.12); color: #5eead4; }
-.loc-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0 12px; }
-.loc-bar .grow { flex: 1; }
-.seg { display: inline-flex; padding: 3px; border-radius: 12px; border: 1px solid var(--line); background: #071a1c; }
-.seg button { background: transparent; color: var(--muted); padding: 6px 12px; border-radius: 9px; }
-.seg button.on { background: linear-gradient(180deg, #5eead4, #14b8a6); color: #042f2e; }
-.seg { display: inline-flex; padding: 3px; border-radius: 12px; border: 1px solid var(--line); background: #071a1c; }
-.seg button { background: transparent; color: var(--muted); padding: 6px 12px; border-radius: 9px; }
-.seg button.on { background: linear-gradient(180deg, #5eead4, #14b8a6); color: #042f2e; }
-.loc-tag { align-self: flex-start; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 0; cursor: pointer; }
-.loc-tag.inside { background: #1e3a5f; color: #93c5fd; }
-.loc-tag.outside { background: #713f12; color: #fde68a; }
 .card-leave-active { transition: all .3s; } .card-leave-to { opacity: 0; transform: scale(.9); }
 @keyframes rise { from { opacity: 0; transform: translateY(14px); } }
 

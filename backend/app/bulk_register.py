@@ -13,13 +13,13 @@ import re
 import zipfile
 from pathlib import PurePosixPath
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from .config import MAX_IMAGE_BYTES
-from .db import WORK_LOCATIONS, Embedding, Person, PersonPhoto, get_db
+from .db import Embedding, Person, PersonPhoto, get_db
 from .pipeline import decode_image, faces
 from .security import current_hr
 
@@ -82,7 +82,7 @@ def _iter_images(uploads: list[tuple[str, bytes]]):
             yield base, data, None
 
 
-def _register_one(db: Session, name: str, code: str, data: bytes, location: str):
+def _register_one(db: Session, name: str, code: str, data: bytes):
     from .main import face_thumbnail  # avoid an import cycle
     img = decode_image(data)
     found = faces.detect(img)
@@ -94,11 +94,9 @@ def _register_one(db: Session, name: str, code: str, data: bytes, location: str)
     person = db.query(Person).filter(Person.employee_code == code).first()
     created = person is None
     if created:
-        person = Person(name=name, employee_code=code, work_location=location)
+        person = Person(name=name, employee_code=code)
         db.add(person)
         db.flush()
-    else:
-        person.work_location = location
     db.add(Embedding(person_id=person.id, vec=vec.tobytes()))
     thumb = face_thumbnail(img, face)
     if thumb is not None:
@@ -112,14 +110,9 @@ def _register_one(db: Session, name: str, code: str, data: bytes, location: str)
 
 
 @router.post("/api/register/bulk")
-async def register_bulk(files: list[UploadFile] = File(...), work_location: str = Form("inside"),
-                        db: Session = Depends(get_db),
+async def register_bulk(files: list[UploadFile] = File(...), db: Session = Depends(get_db),
                         _=Depends(current_hr)):
-    """Upload a zip and/or many image files named Name_Surname-EmployeeID.jpg.
-    work_location ('inside' office / 'outside' site) is applied to every person in the batch."""
-    location = work_location.strip().lower()
-    if location not in WORK_LOCATIONS:
-        raise HTTPException(400, "work_location must be 'inside' or 'outside'")
+    """Upload a zip and/or many image files named Name_Surname-EmployeeID.jpg."""
     uploads = []
     size = 0
     for f in files:
@@ -140,7 +133,7 @@ async def register_bulk(files: list[UploadFile] = File(...), work_location: str 
         else:
             row["name"], row["employee_code"] = parsed
             try:
-                status, detail, pid = await run_in_threadpool(_register_one, db, *parsed, data, location)
+                status, detail, pid = await run_in_threadpool(_register_one, db, *parsed, data)
                 row.update(status=status, detail=detail, person_id=pid)
             except HTTPException as exc:
                 db.rollback()

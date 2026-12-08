@@ -42,8 +42,6 @@ export const api = {
   del: async (url) => (await request(url, { method: 'DELETE' })).json(),
   json: async (url, body) =>
     (await request(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json(),
-  patch: async (url, body) =>
-    (await request(url, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json(),
   put: async (url, body) =>
     (await request(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json(),
   form: async (url, fd) => (await request(url, { method: 'POST', body: fd })).json(),
@@ -52,10 +50,5 @@ export const api = {
 
 // Where an attendance record came from: a WhatsApp number, a device name or an IP address.
 export const sourceLabel = (s) => (s && s.startsWith('WA ') ? 'WhatsApp ' + s.slice(3) : s === 'image' ? 'Web upload' : s === 'manual' ? 'Manual (HR)' : s || '')
-// Work location: office staff are checked by face only; site staff by face + PPE.
-export const LOCATION = {
-  inside: { label: 'Office', hint: 'Inside office · face only, no PPE check' },
-  outside: { label: 'Site', hint: 'Outside / site · face + PPE check' },
-}
 export const ymd = (d) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
