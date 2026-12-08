@@ -6,3 +6,6 @@ frontend/dist/
 __pycache__/
 .env
 *.pt
+
+# employee photos used for bulk registration (personal data)
+user-data/

@@ -34,6 +34,11 @@ if not exist frontend\node_modules (
 )
 
 rem ---- start ------------------------------------------------------------------
+powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue) { exit 1 }" || (
+  echo [ERROR] Port 8000 is already in use - an old backend is probably still running.
+  echo         Run stop_all.bat first, then run this again.
+  pause & exit /b 1
+)
 echo Starting backend on http://localhost:8000 ...
 start "NETKOM Backend" cmd /k "cd /d %~dp0backend && .venv\Scripts\python -m uvicorn app.main:app --port 8000"
 

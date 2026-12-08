@@ -2,6 +2,7 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { api } from '../api'
 import Avatar from '../components/Avatar.vue'
+import BulkRegister from '../components/BulkRegister.vue'
 
 const people = ref([])
 const search = ref('')
@@ -191,6 +192,8 @@ onBeforeUnmount(() => { clearInterval(timer); if (preview.value) URL.revokeObjec
       <p v-if="error && phase !== 'failed'" class="err">{{ error }}</p>
     </form>
   </section>
+
+  <BulkRegister @done="load(); version++" />
 
   <section class="panel">
     <div class="row between">

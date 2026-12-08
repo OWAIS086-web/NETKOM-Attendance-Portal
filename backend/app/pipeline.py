@@ -13,7 +13,10 @@ ppe = PPEService()
 
 
 async def read_image(file: UploadFile):
-    data = await file.read()
+    return decode_image(await file.read())
+
+
+def decode_image(data: bytes):
     if len(data) > MAX_IMAGE_BYTES:
         raise HTTPException(413, "Image too large")
     img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)

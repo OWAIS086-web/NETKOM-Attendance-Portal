@@ -39,6 +39,8 @@ async def lifespan(_):
 
 app = FastAPI(title="NETKOM Attendance Portal API", lifespan=lifespan)
 app.include_router(whatsapp_ctl.router)
+from . import bulk_register  # noqa: E402  (registered before /api/register for clarity)
+app.include_router(bulk_register.router)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"],
                    allow_headers=["*"])
 
