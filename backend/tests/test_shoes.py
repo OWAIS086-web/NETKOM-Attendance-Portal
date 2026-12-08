@@ -1,4 +1,6 @@
-from app.ppe_service import shoes_ok
+import numpy as np
+
+from app.ppe_service import bare_skin_fraction, decide_shoes, feet_region, shoes_ok
 
 
 def test_clear_shoes_pass():
@@ -7,12 +9,40 @@ def test_clear_shoes_pass():
 
 
 def test_weak_detection_on_unusual_footwear_passes():
-    # the old rule needed >= 0.35; sneakers / unfamiliar work boots often score ~0.2
     assert shoes_ok(0.2, 0.0)
     assert shoes_ok(0.18, 0.12)
 
 
 def test_no_detection_or_clear_no_shoes_fails():
-    assert not shoes_ok(0.0, 0.0)          # feet not visible
-    assert not shoes_ok(0.1, 0.0)          # too weak to be real
-    assert not shoes_ok(0.3, 0.7)          # model is clearly saying "no shoes"
+    assert not shoes_ok(0.0, 0.0)
+    assert not shoes_ok(0.1, 0.0)
+    assert not shoes_ok(0.3, 0.7)
+
+
+def test_feet_region_requires_feet_inside_image():
+    assert feet_region((1000, 400), (100, 100, 200, 900)) is not None
+    assert feet_region((1000, 400), (100, 100, 200, 999)) is None    # cut off at the bottom
+    assert feet_region((1000, 400), (100, 100, 200, 140)) is None    # person too small
+
+
+def _bgr(rgb):
+    return np.full((40, 60, 3), rgb[::-1], np.uint8)
+
+
+def test_skin_fraction_dark_shoe_vs_bare_foot():
+    assert bare_skin_fraction(_bgr((25, 25, 30))) < 0.05          # black boot
+    assert bare_skin_fraction(_bgr((200, 200, 200))) < 0.05       # white/grey sneaker
+    assert bare_skin_fraction(_bgr((205, 150, 120))) > 0.9        # bare skin (sandals)
+
+
+def test_decide_shoes_fallback():
+    # model unsure, feet visible and covered -> closed footwear
+    assert decide_shoes(0.0, 0.0, True, 0.02)
+    # model unsure, feet show a lot of skin -> sandals / barefoot
+    assert not decide_shoes(0.0, 0.0, True, 0.4)
+    # feet not in the photo -> cannot confirm
+    assert not decide_shoes(0.0, 0.0, False, 0.0)
+    # model is confident there are no shoes -> fail even if covered
+    assert not decide_shoes(0.0, 0.6, True, 0.0)
+    # model detects shoes -> pass
+    assert decide_shoes(0.3, 0.0, False, 1.0)

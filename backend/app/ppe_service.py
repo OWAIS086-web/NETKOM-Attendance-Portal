@@ -35,6 +35,43 @@ def shoes_ok(shoes: float, no_shoes: float) -> bool:
     return shoes >= SHOES_CONF and shoes >= no_shoes * NO_SHOES_MARGIN
 
 
+# Fallback when the model has no clear opinion: feet visible and covered (little bare skin).
+FEET_SKIN_MAX = float(os.getenv("FEET_SKIN_MAX", "0.12"))
+NO_SHOES_STRONG = 0.5   # a "no_shoes" this confident always fails
+
+
+def feet_region(img_shape, box):
+    """Bottom of the person box, a bit wider; None if the feet are cut off by the image edge."""
+    H, W = img_shape[:2]
+    x1, y1, x2, y2 = box
+    h, w = y2 - y1, x2 - x1
+    if h < 60 or y2 >= H - 3:
+        return None
+    return (int(max(0, x1 - 0.15 * w)), int(max(0, y2 - 0.22 * h)),
+            int(min(W, x2 + 0.15 * w)), int(min(H, y2 + 0.04 * h)))
+
+
+def bare_skin_fraction(crop, mask_crop=None) -> float:
+    """Share of skin-coloured pixels on the person's feet (sandals / bare feet show a lot)."""
+    if crop.size == 0:
+        return 1.0
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    Hh, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    ycc = cv2.cvtColor(crop, cv2.COLOR_BGR2YCrCb)
+    Cr, Cb = ycc[..., 1], ycc[..., 2]
+    skin = (Hh <= 25) & (S >= 40) & (V >= 60) & (Cr >= 135) & (Cr <= 180) & (Cb >= 85) & (Cb <= 135)
+    area = mask_crop.astype(bool) if mask_crop is not None and mask_crop.any() else np.ones(skin.shape, bool)
+    return float((skin & area).sum()) / max(1, int(area.sum()))
+
+
+def decide_shoes(shoes: float, no_shoes: float, feet_visible: bool, skin: float) -> bool:
+    if shoes_ok(shoes, no_shoes):
+        return True
+    if not feet_visible or no_shoes >= NO_SHOES_STRONG:
+        return False
+    return skin <= FEET_SKIN_MAX   # covered feet = closed footwear
+
+
 def imgsz_for(img):
     """Never upscale: small images at 640, large ones up to 1280 for small/distant people."""
     side = max(img.shape[:2])
@@ -81,6 +118,22 @@ class PPEService:
                                        res.boxes.cls.cpu().numpy(),
                                        res.boxes.conf.cpu().numpy())]
         return out
+
+    def feet_closeup(self, crop):
+        """Second look at an enlarged crop of the feet: in full-body photos the shoes are often
+        only a few pixels tall and the whole-image pass misses them."""
+        if crop.size == 0 or min(crop.shape[:2]) < 8:
+            return 0.0, 0.0
+        scale = 640 / max(crop.shape[:2])
+        big = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        with self.lock:
+            res = self.ppe_model.predict(big, conf=min(SHOES_CONF, 0.1), imgsz=640, verbose=False)[0]
+        best = {"shoes": 0.0, "no_shoes": 0.0}
+        for c, s in zip(res.boxes.cls.cpu().numpy(), res.boxes.conf.cpu().numpy()):
+            n = res.names[int(c)]
+            if n in best:
+                best[n] = max(best[n], float(s))
+        return best["shoes"], best["no_shoes"]
 
     @staticmethod
     def blue_shirt(img, box, mask, vest_boxes):
@@ -158,12 +211,19 @@ class PPEService:
             hat, nohat = g("hat", "helmet"), g("nohat", "no_helmet")
             vest, novest = g("vest"), g("novest")
             shoes, noshoes = g("shoes"), g("no_shoes")
+            region = feet_region(img.shape, box)
+            skin = 1.0
+            if region is not None and not shoes_ok(shoes, noshoes):
+                fx1, fy1, fx2, fy2 = region
+                s2, n2 = self.feet_closeup(img[fy1:fy2, fx1:fx2])
+                shoes, noshoes = max(shoes, s2), max(noshoes, n2)
+                skin = bare_skin_fraction(img[fy1:fy2, fx1:fx2], mask[fy1:fy2, fx1:fx2])
             helmet = hat >= CONF and hat > nohat
             if hat >= CONF and abs(hat - nohat) < 0.15:   # model unsure: check the head colour
                 helmet = self.looks_like_helmet(img, head_box[i][0])
             results.append({
                 "helmet": bool(helmet),
-                "safety_shoes": bool(shoes_ok(shoes, noshoes)),
+                "safety_shoes": bool(decide_shoes(shoes, noshoes, region is not None, skin)),
                 "safety_jacket": bool(vest >= CONF and vest > novest),
                 "blue_shirt": bool(self.blue_shirt(img, box, mask, vests[i])),
             })
