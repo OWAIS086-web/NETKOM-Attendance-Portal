@@ -10,6 +10,7 @@
 Every detection is assigned to exactly one person, so people standing close together
 do not share each other's helmets or vests.
 """
+import os
 import threading
 
 import cv2
@@ -20,6 +21,18 @@ from .models_dl import get_model
 
 CONF = 0.35
 MAX_IMGSZ = 1280
+# Footwear is judged more leniently than the other PPE: any closed work shoe, boot or sneaker
+# should count. The model is unsure about shoes it was not trained on, so it only needs a weak
+# "shoes" detection, as long as it is not clearly saying "no shoes" instead.
+SHOES_CONF = float(os.getenv("SHOES_CONF", "0.15"))
+NO_SHOES_MARGIN = float(os.getenv("NO_SHOES_MARGIN", "0.8"))
+SHOE_CLASSES = ("shoes", "no_shoes")
+OTHER_MIN_CONF = 0.25     # every other class keeps the original detection threshold
+
+
+def shoes_ok(shoes: float, no_shoes: float) -> bool:
+    """shoes / no_shoes are the best detection scores inside the person's feet area."""
+    return shoes >= SHOES_CONF and shoes >= no_shoes * NO_SHOES_MARGIN
 
 
 def imgsz_for(img):
@@ -53,7 +66,7 @@ class PPEService:
             out.append((list(map(float, b)), mask))
         return out
 
-    def _dets(self, model, img, multi_scale=False):
+    def _dets(self, model, img, multi_scale=False, conf=0.25):
         """Detections at the image's own size; with multi_scale also at 640 px.
         The hat/vest model gives different answers at different sizes (e.g. a white helmet
         at night: 'hat' at 640, 'nohat' at 1280), so both opinions are collected and
@@ -62,7 +75,7 @@ class PPEService:
         out = []
         for sz in sorted(sizes):
             with self.lock:
-                res = model.predict(img, conf=0.25, imgsz=sz, verbose=False)[0]
+                res = model.predict(img, conf=conf, imgsz=sz, verbose=False)[0]
             out += [(res.names[int(c)], float(s), list(map(float, b)))
                     for b, c, s in zip(res.boxes.xyxy.cpu().numpy(),
                                        res.boxes.cls.cpu().numpy(),
@@ -112,7 +125,9 @@ class PPEService:
         if not people:
             return []
         safety = self._dets(self.safety_model, img, multi_scale=True)
-        ppe = self._dets(self.ppe_model, img)
+        # Ask the model for weak shoe detections too, but keep the old threshold for all other classes.
+        ppe = [d for d in self._dets(self.ppe_model, img, conf=min(SHOES_CONF, OTHER_MIN_CONF))
+               if d[0] in SHOE_CLASSES or d[1] >= OTHER_MIN_CONF]
         owned = [dict() for _ in people]       # person -> class -> best conf
         vests = [[] for _ in people]
         head_box = [(None, 0.0) for _ in people]
@@ -148,7 +163,7 @@ class PPEService:
                 helmet = self.looks_like_helmet(img, head_box[i][0])
             results.append({
                 "helmet": bool(helmet),
-                "safety_shoes": bool(shoes >= CONF and shoes > noshoes),
+                "safety_shoes": bool(shoes_ok(shoes, noshoes)),
                 "safety_jacket": bool(vest >= CONF and vest > novest),
                 "blue_shirt": bool(self.blue_shirt(img, box, mask, vests[i])),
             })
