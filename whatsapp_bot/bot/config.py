@@ -32,9 +32,19 @@ class Config:
     api_timeout: float = 60.0
     api_retries: int = 2
     max_message_age_s: int = 300
-    max_images_per_hour: int = 30
+    # WhatsApp ban safety: the bot only ever replies (never messages first), stays silent to
+    # unknown numbers, and keeps its sending rate low and human-like.
+    max_images_per_hour: int = 10
     reject_forwarded: bool = True
-    reply_to_unauthorized: bool = True
+    reply_to_unauthorized: bool = False
+    max_replies_per_minute: int = 20       # all chats together
+    # Liveness: a short video turning the head, in a pattern the bot asks for (a photo of a
+    # photo cannot do it). Off = a selfie photo is enough.
+    require_liveness: bool = True
+    challenge_ttl_s: int = 600
+    max_video_bytes: int = 16 * 1024 * 1024
+    max_video_seconds: int = 15
+    location_max_age_s: int = 600          # a shared location is used for this long
     log_level: str = "INFO"
     allow_insecure_http: bool = False
 
@@ -77,9 +87,15 @@ class Config:
             api_timeout=float(e.get("API_TIMEOUT_S", "60")),
             api_retries=int(e.get("API_RETRIES", "2")),
             max_message_age_s=int(e.get("MAX_MESSAGE_AGE_S", "300")),
-            max_images_per_hour=int(e.get("MAX_IMAGES_PER_HOUR", "30")),
+            max_images_per_hour=int(e.get("MAX_IMAGES_PER_HOUR", "10")),
             reject_forwarded=flag("REJECT_FORWARDED", True),
-            reply_to_unauthorized=flag("REPLY_TO_UNAUTHORIZED", True),
+            reply_to_unauthorized=flag("REPLY_TO_UNAUTHORIZED", False),
+            max_replies_per_minute=int(e.get("MAX_REPLIES_PER_MINUTE", "20")),
+            require_liveness=flag("REQUIRE_LIVENESS", True),
+            challenge_ttl_s=int(e.get("CHALLENGE_TTL_S", "600")),
+            max_video_bytes=int(e.get("MAX_VIDEO_MB", "16")) * 1024 * 1024,
+            max_video_seconds=int(e.get("MAX_VIDEO_SECONDS", "15")),
+            location_max_age_s=int(e.get("LOCATION_MAX_AGE_S", "600")),
             log_level=e.get("LOG_LEVEL", "INFO").upper(),
             allow_insecure_http=insecure,
         )

@@ -4,7 +4,9 @@ import numpy as np
 from fastapi import HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
+from . import rules
 from .config import MAX_IMAGE_BYTES, MAX_SIDE
+from .db import Person
 from .face_service import FaceService
 from .ppe_service import PPEService
 
@@ -107,6 +109,7 @@ def analyze(img, db: Session):
             estimated.add(pi)
 
     face_heights = {pi: float(found[fi][3]) for pi, fi in face_of.items()}
+    base = rules.defaults(db)
     checks = ppe.analyze(img, people, face_heights)
     out_people, out_faces = [], []
     for fi, f in enumerate(found):
@@ -117,9 +120,11 @@ def analyze(img, db: Session):
     for pi, (box, _) in enumerate(people):
         fi = face_of.get(pi)
         pid, name = (ids[fi][0], ids[fi][1]) if fi is not None else (None, None)
+        rule = rules.for_person(db, db.get(Person, pid) if pid is not None else None, base)
+        required = rule["ppe_required"]
         out_people.append({"box": box, "ppe": checks[pi], "person_id": pid,
                            "name": name or ("Unknown" if fi is not None else None),
                            "known": pid is not None, "face": fi,
-                           "estimated": pi in estimated,
-                           "compliant": all(checks[pi].values())})
+                           "estimated": pi in estimated, "ppe_required": required,
+                           "compliant": all(checks[pi].get(k) for k in required)})
     return {"width": W, "height": H, "faces": out_faces, "people": out_people}

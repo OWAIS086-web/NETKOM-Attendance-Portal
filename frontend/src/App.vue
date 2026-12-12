@@ -13,8 +13,11 @@ const NAV = [
   { to: '/detect', label: 'Detect & mark', short: 'Detect', icon: 'M4 4h4V2H2v6h2V4Zm16 0v4h2V2h-6v2h4ZM4 16H2v6h6v-2H4v-4Zm16 4h-4v2h6v-6h-2v4ZM12 7a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm-6 11c0-2.2 2.7-3.5 6-3.5s6 1.3 6 3.5v1H6v-1Z' },
   { to: '/register', label: 'Register people', short: 'Register', icon: 'M15 12a4 4 0 1 0-4-4 4 4 0 0 0 4 4Zm0 2c-2.7 0-8 1.3-8 4v2h16v-2c0-2.7-5.3-4-8-4ZM6 10V7H4v3H1v2h3v3h2v-3h3v-2H6Z' },
   { to: '/attendance', label: 'Attendance records', short: 'Records', icon: 'M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Zm0 16H5V9h14v11ZM7 11h5v5H7v-5Z' },
+  { to: '/ppe', label: 'PPE report', short: 'PPE', tab: false, icon: 'M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3Zm-1.5 14.5-4-4 1.4-1.4 2.6 2.6 5.6-5.6 1.4 1.4-7 7Z' },
+  { to: '/settings', label: 'Sites & settings', short: 'Settings', tab: false, icon: 'M19.4 13a7.7 7.7 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7 7 0 0 0-1.7-1L15 3h-4l-.3 2.9a7 7 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.7 7.7 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7 7 0 0 0 1.7 1L11 21h4l.3-2.9a7 7 0 0 0 1.7-1l2.5 1 2-3.5-2.1-1.6ZM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z' },
   { to: '/whatsapp', label: 'WhatsApp bot', short: 'WhatsApp', icon: 'M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2Zm5.2 13.9c-.2.6-1.3 1.2-1.8 1.2-.5.1-1 .2-3.3-.7-2.8-1.2-4.6-4-4.7-4.2-.1-.2-1.1-1.5-1.1-2.8s.7-2 1-2.3c.2-.3.5-.3.7-.3h.5c.2 0 .4 0 .6.5l.8 2c.1.2.1.4 0 .5l-.4.6-.4.4c-.1.2-.3.3-.1.6.2.3.8 1.3 1.7 2.1 1.2 1 2.1 1.3 2.4 1.5.3.1.5.1.6-.1l.9-1.1c.2-.2.4-.2.6-.1l1.9.9c.3.1.5.2.5.3.1.2.1.8-.1 1.3Z' },
 ]
+NAV.splice(NAV.length - 1, 0, { to: '/group', label: 'WhatsApp group', short: 'Group', icon: 'M16 11a3 3 0 1 0-3-3 3 3 0 0 0 3 3Zm-8 0a3 3 0 1 0-3-3 3 3 0 0 0 3 3Zm0 2c-2.3 0-7 1.2-7 3.5V19h14v-2.5C15 14.2 10.3 13 8 13Zm8 0c-.3 0-.6 0-1 .1a4.2 4.2 0 0 1 2 3.4V19h6v-2.5c0-2.3-4.7-3.5-7-3.5Z' })
 const title = () => NAV.find((n) => route.path.startsWith(n.to))?.label || ''
 function logout() { setSession('', ''); router.push('/login') }
 </script>
@@ -56,7 +59,7 @@ function logout() { setSession('', ''); router.push('/login') }
 
     <!-- Bottom tabs (mobile) -->
     <nav class="app-tabs">
-      <router-link v-for="n in NAV" :key="n.to" :to="n.to">
+      <router-link v-for="n in NAV.filter((x) => x.tab !== false)" :key="n.to" :to="n.to">
         <svg viewBox="0 0 24 24"><path :d="n.icon" /></svg><span>{{ n.short }}</span>
       </router-link>
     </nav>

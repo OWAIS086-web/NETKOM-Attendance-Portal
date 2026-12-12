@@ -1,4 +1,4 @@
-﻿"""Image validation and temporary file handling."""
+"""Image / video validation and temporary file handling."""
 from __future__ import annotations
 
 import contextlib
@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-ALLOWED = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+ALLOWED = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "video/mp4": ".mp4"}
 
 
 class InvalidImage(ValueError):
@@ -22,6 +22,8 @@ def sniff_type(data: bytes) -> str | None:
         return "image/png"
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
+    if data[4:8] == b"ftyp":   # MP4 / 3GP, what WhatsApp sends for videos and video notes
+        return "video/mp4"
     return None
 
 
@@ -31,9 +33,19 @@ def validate_image(data: bytes, max_bytes: int) -> str:
     if len(data) > max_bytes:
         raise InvalidImage("image too large")
     kind = sniff_type(data)
-    if kind is None:
+    if kind is None or kind.startswith("video/"):
         raise InvalidImage("unsupported image type")
     return kind
+
+
+def validate_video(data: bytes, max_bytes: int) -> str:
+    if not data:
+        raise InvalidImage("empty video")
+    if len(data) > max_bytes:
+        raise InvalidImage("video too large")
+    if sniff_type(data) != "video/mp4":
+        raise InvalidImage("unsupported video type")
+    return "video/mp4"
 
 
 @contextlib.contextmanager

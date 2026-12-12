@@ -6,4 +6,6 @@ opencv-python-headless
 ultralytics
 sqlalchemy
 PyJWT
+psutil
+openpyxl
 psycopg2-binary

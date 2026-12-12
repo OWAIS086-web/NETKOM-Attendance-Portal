@@ -16,6 +16,11 @@ class StateStore:
             CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, phone TEXT, ts REAL, status TEXT);
             CREATE TABLE IF NOT EXISTS images(sha256 TEXT PRIMARY KEY, phone TEXT, ts REAL);
             CREATE INDEX IF NOT EXISTS ix_messages_phone_ts ON messages(phone, ts);
+            CREATE TABLE IF NOT EXISTS challenges(phone TEXT PRIMARY KEY, turns INTEGER, ts REAL);
+            CREATE TABLE IF NOT EXISTS locations(phone TEXT PRIMARY KEY, lat REAL, lon REAL, ts REAL);
+            CREATE TABLE IF NOT EXISTS contacts(phone TEXT PRIMARY KEY, ts REAL);
+            CREATE TABLE IF NOT EXISTS group_msgs(chat TEXT, id TEXT, ts REAL, from_me INTEGER,
+                                                  PRIMARY KEY(chat, id));
             """
         )
 
@@ -34,12 +39,23 @@ class StateStore:
         with self._lock:
             self._db.execute("UPDATE messages SET phone=?, status=? WHERE id=?", (phone, status, msg_id))
 
-    def recent_count(self, phone: str, window_s: int = 3600) -> int:
-        """Photos from this sender that were actually processed recently (blocked ones do not extend the limit)."""
+    # Messages the bot turned away itself, without any face check (wrong kind, expired challenge,
+    # too old, forwarded, ...). They cost nothing, so they do not use up the sender's hourly limit.
+    FREE_STATUSES = ("claimed", "processing", "rate_limited", "liveness_required", "no_challenge", "stale",
+                     "forwarded", "too_long", "too_large", "video_not_needed", "invalid_image", "unauthorized",
+                     "download_failed", "replay", "api_error", "api_auth", "location_required")
+
+    def recent_checks(self, phone: str, window_s: int = 3600) -> list[float]:
+        """Times of this sender's photos/videos that were really checked in the last window_s seconds."""
+        marks = ",".join("?" * len(self.FREE_STATUSES))
         with self._lock:
-            return self._db.execute(
-                "SELECT COUNT(*) FROM messages WHERE phone=? AND ts>? AND status NOT IN ('claimed', 'rate_limited')",
-                (phone, time.time() - window_s)).fetchone()[0]
+            rows = self._db.execute(
+                f"SELECT ts FROM messages WHERE phone=? AND ts>? AND status NOT IN ({marks}) ORDER BY ts",
+                (phone, time.time() - window_s, *self.FREE_STATUSES)).fetchall()
+        return [r[0] for r in rows]
+
+    def recent_count(self, phone: str, window_s: int = 3600) -> int:
+        return len(self.recent_checks(phone, window_s))
 
     def image_seen(self, sha256: str) -> bool:
         with self._lock:
@@ -49,11 +65,61 @@ class StateStore:
         with self._lock:
             self._db.execute("INSERT OR IGNORE INTO images VALUES(?,?,?)", (sha256, phone, time.time()))
 
+    # ---- liveness challenge: how many head turns this employee must show
+    def set_challenge(self, phone: str, turns: int) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO challenges VALUES(?,?,?)", (phone, turns, time.time()))
+
+    def challenge(self, phone: str, max_age_s: int) -> int | None:
+        with self._lock:
+            row = self._db.execute("SELECT turns, ts FROM challenges WHERE phone=?", (phone,)).fetchone()
+        return row[0] if row and time.time() - row[1] <= max_age_s else None
+
+    def clear_challenge(self, phone: str) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM challenges WHERE phone=?", (phone,))
+
+    # ---- last location shared in the chat
+    def set_location(self, phone: str, lat: float, lon: float, ts: float | None = None) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO locations VALUES(?,?,?,?)", (phone, lat, lon, ts or time.time()))
+
+    def location(self, phone: str, max_age_s: int) -> tuple[float, float] | None:
+        with self._lock:
+            row = self._db.execute("SELECT lat, lon, ts FROM locations WHERE phone=?", (phone,)).fetchone()
+        return (row[0], row[1]) if row and time.time() - row[2] <= max_age_s else None
+
+    # ---- when an employee last wrote to the bot (reminders go only to recent contacts)
+    def touch(self, phone: str, ts: float | None = None) -> None:
+        if phone:
+            with self._lock:
+                self._db.execute("INSERT OR REPLACE INTO contacts VALUES(?,?)", (phone, ts or time.time()))
+
+    def last_contact(self, phone: str) -> float | None:
+        with self._lock:
+            a = self._db.execute("SELECT ts FROM contacts WHERE phone=?", (phone,)).fetchone()
+            b = self._db.execute("SELECT MAX(ts) FROM messages WHERE phone=?", (phone,)).fetchone()
+        times = [r[0] for r in (a, b) if r and r[0]]
+        return max(times) if times else None
+
+    # ---- messages seen in groups: anchors for asking WhatsApp for earlier messages ("Sync today")
+    def remember_group_msg(self, chat: str, msg_id: str, ts: float, from_me: bool) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR IGNORE INTO group_msgs VALUES(?,?,?,?)", (chat, msg_id, ts, int(from_me)))
+
+    def group_anchor(self, chat: str) -> tuple[str, float, bool] | None:
+        """The newest message known in the chat: a sync fetches the messages before it."""
+        with self._lock:
+            row = self._db.execute("SELECT id, ts, from_me FROM group_msgs WHERE chat=? ORDER BY ts DESC LIMIT 1",
+                                   (chat,)).fetchone()
+        return (row[0], row[1], bool(row[2])) if row else None
+
     def purge(self, older_than_s: int = 30 * 86400) -> None:
         cutoff = time.time() - older_than_s
         with self._lock:
             self._db.execute("DELETE FROM messages WHERE ts<?", (cutoff,))
             self._db.execute("DELETE FROM images WHERE ts<?", (cutoff,))
+            self._db.execute("DELETE FROM group_msgs WHERE ts<?", (cutoff,))
 
     def close(self) -> None:
         self._db.close()

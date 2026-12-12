@@ -1,7 +1,8 @@
 @echo off
 rem Stops the backend (port 8000), frontend (port 5173) and any WhatsApp bot process.
 powershell -NoProfile -Command ^
-  "$procs = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and ($_.CommandLine -match 'uvicorn app\.main:app' -or $_.CommandLine -match ' -m bot' -or $_.CommandLine -match 'vite') };" ^
+  "Stop-ScheduledTask -TaskName 'NETKOM Attendance Portal' -ErrorAction SilentlyContinue;" ^
+  "$procs = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and ($_.CommandLine -match 'uvicorn app\.main:app' -or $_.CommandLine -match ' -m bot' -or $_.CommandLine -match 'vite' -or $_.CommandLine -match 'server_watchdog\.ps1') };" ^
   "foreach ($p in $procs) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue };" ^
   "foreach ($port in 8000,5173) { Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue } };" ^
   "Start-Sleep -Seconds 2;" ^

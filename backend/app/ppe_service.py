@@ -4,6 +4,7 @@
 - Helmet and safety jacket (hi-vis vest): YOLO11m trained on hat/nohat/vest/novest
   (wesjos/Yolo-hard-hat-safety-vest, Hugging Face).
 - Safety shoes (and a second helmet opinion): YOLOv8m PPE model (keremberke, Hugging Face).
+- Gloves and glasses are no longer checked: too unreliable on real site photos.
 - Blue uniform shirt: no pretrained class exists, so colour is checked on the person's own
   pixels (silhouette), excluding skin and the area covered by a vest.
 
@@ -28,6 +29,9 @@ SHOES_CONF = float(os.getenv("SHOES_CONF", "0.15"))
 NO_SHOES_MARGIN = float(os.getenv("NO_SHOES_MARGIN", "0.8"))
 SHOE_CLASSES = ("shoes", "no_shoes")
 OTHER_MIN_CONF = 0.25     # every other class keeps the original detection threshold
+SHIRT_MIN_VISIBLE = float(os.getenv("SHIRT_MIN_VISIBLE", "0.004"))      # shirt pixels / person box
+SHIRT_MIN_BLUE_AREA = float(os.getenv("SHIRT_MIN_BLUE_AREA", "0.003"))
+SHIRT_MIN_BLUE_SHARE = float(os.getenv("SHIRT_MIN_BLUE_SHARE", "0.16"))  # blue share of the visible shirt
 
 
 def shoes_ok(shoes: float, no_shoes: float) -> bool:
@@ -88,6 +92,13 @@ def imgsz_for(img):
 # class -> (name, vertical band of the person box where it must be)
 BANDS = {"hat": (0, 0.35), "nohat": (0, 0.35), "helmet": (0, 0.35), "no_helmet": (0, 0.35),
          "vest": (0.1, 0.7), "novest": (0.1, 0.7), "shoes": (0.7, 1.0), "no_shoes": (0.7, 1.0)}
+
+
+def _iou(a, b):
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    return inter / max(1e-6, (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter)
 
 
 class PPEService:
@@ -163,11 +174,13 @@ class PPEService:
         hivis = (H >= 20) & (H <= 50) & (S >= 100) & (V >= 120)   # vest parts outside its box
         black = V < 45                                             # straps, gloves, shadows
         valid = region & ~skin & ~hivis & ~black
+        # Under a vest only the sleeves and collar show (a few % of the box), and at night the blue
+        # is dull; measured on 45 workers from real crew photos, non-blue shirts stay <= 12% blue.
         n = int(valid.sum())
-        if n < 0.02 * w * h:
+        if n < SHIRT_MIN_VISIBLE * w * h:
             return False
         nb = int((blue & valid).sum())
-        return nb >= 0.01 * w * h and nb / n >= 0.30
+        return nb >= SHIRT_MIN_BLUE_AREA * w * h and nb / n >= SHIRT_MIN_BLUE_SHARE
 
     @staticmethod
     def looks_like_helmet(img, box):
@@ -176,18 +189,19 @@ class PPEService:
         if box is None:
             return False
         x1, y1, x2, y2 = [int(v) for v in box]
-        crop = img[max(0, y1): y1 + max(1, (y2 - y1) // 2), max(0, x1): x2]
+        inset = (x2 - x1) // 5           # the middle of the shell, not the background beside it
+        crop = img[max(0, y1): y1 + max(1, (y2 - y1) // 2), max(0, x1 + inset): max(x1 + inset + 1, x2 - inset)]
         if crop.size == 0:
             return False
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
         H, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
         coloured = (S >= 170) & (V >= 120)
         coloured |= (H > 22) & (S >= 100) & (V >= 120)   # yellow / green / blue shells
-        white = (S <= 45) & (V >= 170)
+        white = (S <= 80) & (V >= 120)    # white, also when tinted by orange/purple street light at night
         return float((coloured | white).mean()) >= 0.40
 
     def analyze(self, img, people, face_heights=None):
-        """people: [(box, mask)] -> [{'helmet','safety_shoes','safety_jacket','blue_shirt'}]"""
+        """people: [(box, mask)] -> [{'helmet','safety_jacket','blue_shirt','safety_shoes'}]"""
         if not people:
             return []
         safety = self._dets(self.safety_model, img, multi_scale=True)
@@ -240,5 +254,7 @@ class PPEService:
                 "safety_jacket": bool(vest >= CONF and vest > novest),
                 "blue_shirt": bool(self.blue_shirt(img, box, mask, vests[i])),
             })
+        from . import training   # learned checks from HR corrections, when they beat the rules
+        training.apply(self, img, people, results)
         return results
 

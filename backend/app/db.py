@@ -1,7 +1,7 @@
-from datetime import date, datetime
+from datetime import date, datetime, time
 
-from sqlalchemy import (JSON, Date, DateTime, Float, ForeignKey, LargeBinary, String,
-                        UniqueConstraint, create_engine, event)
+from sqlalchemy import (JSON, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String,
+                        Time, UniqueConstraint, create_engine, event)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from .config import DATABASE_URL
@@ -32,12 +32,73 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(300))
 
 
+class Site(Base):
+    """A work location. With lat/lon set, WhatsApp attendance must come from inside radius_m."""
+    __tablename__ = "sites"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    radius_m: Mapped[int] = mapped_column(Integer, default=200)
+    shift_id: Mapped[int | None] = mapped_column(ForeignKey("shifts.id", ondelete="SET NULL"), nullable=True)
+    proof: Mapped[str | None] = mapped_column(String(10), nullable=True)        # video | photo | None = default
+    ppe_required: Mapped[list | None] = mapped_column(JSON, nullable=True)      # None = company default
+
+
+class AppSetting(Base):
+    """Company-wide settings edited in the portal (see rules.py)."""
+    __tablename__ = "app_settings"
+    key: Mapped[str] = mapped_column(String(50), primary_key=True)
+    value: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class Shift(Base):
+    """Working hours. end <= start means the shift runs past midnight (e.g. 20:00-06:00)."""
+    __tablename__ = "shifts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(60), unique=True)
+    start: Mapped[time] = mapped_column(Time)
+    end: Mapped[time] = mapped_column(Time)
+    grace_min: Mapped[int] = mapped_column(Integer, default=10)          # late only after this
+    overtime_after_min: Mapped[int] = mapped_column(Integer, default=30)  # shorter extra time is not overtime
+    workdays: Mapped[str] = mapped_column(String(7), default="012345")    # 0=Monday .. 6=Sunday
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)      # for people with no shift/site shift
+
+
+class Holiday(Base):
+    __tablename__ = "holidays"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    day: Mapped[date] = mapped_column(Date, unique=True)
+    name: Mapped[str] = mapped_column(String(100))
+
+
+LEAVE_KINDS = ("annual", "sick", "casual", "unpaid", "other")
+
+
+class Leave(Base):
+    __tablename__ = "leaves"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    person_id: Mapped[int] = mapped_column(ForeignKey("people.id", ondelete="CASCADE"), index=True)
+    start: Mapped[date] = mapped_column(Date)
+    end: Mapped[date] = mapped_column(Date)
+    kind: Mapped[str] = mapped_column(String(20), default="annual")
+    note: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # approved (added by HR) | pending (asked for on WhatsApp) | rejected. Only approved leave counts.
+    status: Mapped[str] = mapped_column(String(10), default="approved")
+    source: Mapped[str | None] = mapped_column(String(20), nullable=True)   # None = HR, "whatsapp"
+
+
 class Person(Base):
     __tablename__ = "people"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100), index=True)
     employee_code: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id", ondelete="SET NULL"), nullable=True)
+    shift_id: Mapped[int | None] = mapped_column(ForeignKey("shifts.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    # WhatsApp reminder times "HH:MM", "off", or None = the company default
+    remind_in: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    remind_out: Mapped[str | None] = mapped_column(String(5), nullable=True)
     embeddings = relationship("Embedding", cascade="all, delete-orphan", passive_deletes=True)
     photo = relationship("PersonPhoto", cascade="all, delete-orphan", passive_deletes=True, uselist=False)
     attendance = relationship("Attendance", cascade="all, delete-orphan", passive_deletes=True)
@@ -68,6 +129,52 @@ class Attendance(Base):
     source: Mapped[str] = mapped_column(String(20), default="image")  # image | device | manual
     score: Mapped[float | None] = mapped_column(Float, nullable=True)
     ppe: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    check_out: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    check_out_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id", ondelete="SET NULL"), nullable=True)
+    # {"in": {"lat", "lon", "distance_m"}, "out": {...}} when a location was sent
+    location: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    liveness: Mapped[str | None] = mapped_column(String(20), nullable=True)  # passed | not_checked
+    # photo / video the check-in and check-out were made from (path under data/proofs)
+    proof_in: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    proof_out: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+
+class GroupPhoto(Base):
+    """A photo posted in a watched WhatsApp group and what was found in it (shown on the
+    WhatsApp group page; nothing is ever sent to the group)."""
+    __tablename__ = "group_photos"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    day: Mapped[date] = mapped_column(Date, index=True)
+    taken_at: Mapped[datetime] = mapped_column(DateTime)
+    group_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    proof: Mapped[str | None] = mapped_column(String(120), nullable=True)     # path under data/proofs
+    faces: Mapped[int] = mapped_column(Integer, default=0)
+    unknown: Mapped[int] = mapped_column(Integer, default=0)
+    # [{"person_id", "name", "action", "check_in", "ppe"}]
+    people: Mapped[list | None] = mapped_column(JSON, nullable=True)
+
+
+class BotMessage(Base):
+    """A message the WhatsApp bot sends first: a reminder or a leave decision. `key` makes each
+    one unique (e.g. one check-in reminder per person per day); sent_at is set once delivered."""
+    __tablename__ = "bot_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(80), unique=True)
+    person_id: Mapped[int] = mapped_column(ForeignKey("people.id", ondelete="CASCADE"), index=True)
+    text: Mapped[str] = mapped_column(String(1000))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    result: Mapped[str | None] = mapped_column(String(20), nullable=True)   # sent | skipped
+
+
+class LoginFailure(Base):
+    """One failed HR login. Kept in the database so the lockout holds across workers and hosts."""
+    __tablename__ = "login_failures"
+    __table_args__ = (Index("ix_login_failures_user_at", "username", "at"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(80))
+    at: Mapped[datetime] = mapped_column(DateTime)  # UTC
 
 
 def get_db():

@@ -32,6 +32,12 @@ async function request(url, opts = {}) {
   if (!res.ok) {
     const body = await res.json().catch(() => ({}))
     const d = body.detail
+    if (res.status === 403 && d === 'password_change_required') {
+      // Logged in with the default password: back to the login page to set a new one.
+      setSession('', '')
+      window.location.href = '/login'
+      throw new Error('Please set a new password')
+    }
     throw new Error(typeof d === 'string' ? d : res.status === 422 ? 'Invalid input' : `Request failed (${res.status})`)
   }
   return res
@@ -52,3 +58,23 @@ export const api = {
 export const sourceLabel = (s) => (s && s.startsWith('WA ') ? 'WhatsApp ' + s.slice(3) : s === 'image' ? 'Web upload' : s === 'manual' ? 'Manual (HR)' : s || '')
 export const ymd = (d) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+
+// Download a file from an authenticated endpoint (CSV / Excel).
+export async function download(url, filename) {
+  const blob = await api.blob(url)
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = filename
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+}
+
+export const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+export const PPE_ITEMS = [
+  { key: 'helmet', label: 'Helmet' },
+  { key: 'safety_jacket', label: 'Safety jacket' },
+  { key: 'blue_shirt', label: 'Blue shirt' },
+  { key: 'safety_shoes', label: 'Safety shoes' },
+]
+export const PROOFS = { video: 'Video selfie (head turn)', photo: 'Photo (crew photo allowed)' }
+export const hm = (min) => (min == null ? '' : `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, '0')}m`)

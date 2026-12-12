@@ -3,6 +3,10 @@
 The bot is the separate program in ../whatsapp_bot. It talks to this API with the device
 API key like any other device, and writes its state to a status file that is read here.
 Needs the bot and API on the same machine (not the stock docker-compose layout).
+
+The API may run as several worker processes, and any of them can get the start/stop/status
+request. So the running bot is tracked in a PID file (shared by all workers) and changed only
+while holding a file lock: there is never more than one bot, whichever worker started it.
 """
 import atexit
 import base64
@@ -14,8 +18,10 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
+import psutil
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -32,15 +38,75 @@ DATA = DATA_DIR / "whatsapp"
 DATA.mkdir(parents=True, exist_ok=True)
 EMPLOYEES = DATA / "employees.csv"
 STATUS = DATA / "status.json"
+PID_FILE = DATA / "bot.pid"   # "<pid> <create_time>" of the running bot, shared by all workers
+LOCK_FILE = DATA / "bot.lock"
+REVOKED_FILE = DATA / "revoked"  # WhatsApp unlinked the device; shown until the next start
+WANTED_FILE = DATA / "wanted"    # HR started the bot and has not stopped it (alerts restart it)
 
 router = APIRouter(prefix="/api/whatsapp", tags=["whatsapp"])
-_lock = threading.Lock()
-_proc: subprocess.Popen | None = None
-_revoked = False  # WhatsApp unlinked the device; shown until the next start
+_lock = threading.Lock()  # threads of this process; the file lock covers other processes
+_owned_pid: int | None = None  # bot started by this process (stopped when this process shuts down)
+
+
+@contextmanager
+def _bot_lock():
+    with _lock, open(LOCK_FILE, "a+b") as f:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)  # retries for ~10 s itself
+                    break
+                except OSError:
+                    pass
+            try:
+                yield
+            finally:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _bot_process() -> psutil.Process | None:
+    """The running bot, from the PID file. The start time guards against a reused PID."""
+    try:
+        pid, created = PID_FILE.read_text().split()
+        proc = psutil.Process(int(pid))
+        if abs(proc.create_time() - float(created)) < 1 and proc.status() != psutil.STATUS_ZOMBIE:
+            return proc
+    except (OSError, ValueError, psutil.Error):
+        pass
+    return None
 
 
 def _running() -> bool:
-    return _proc is not None and _proc.poll() is None
+    return _bot_process() is not None
+
+
+def _kill_tree(proc: psutil.Process) -> None:
+    # On Windows the venv python.exe is a launcher: kill the whole tree or the real bot keeps running.
+    try:
+        procs = proc.children(recursive=True) + [proc]
+    except psutil.Error:
+        return
+    for p in procs:
+        try:
+            p.terminate()
+        except psutil.Error:
+            pass
+    _, alive = psutil.wait_procs(procs, timeout=10)
+    for p in alive:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
 
 
 def _session_exists() -> bool:
@@ -48,39 +114,42 @@ def _session_exists() -> bool:
 
 
 def start_bot() -> None:
-    global _proc, _revoked
+    global _owned_pid
     if not DEVICE_API_KEY:
         raise HTTPException(400, "Set DEVICE_API_KEY on the server first; the bot uses it to call this API")
     if not Path(BOT_PYTHON).exists():
         raise HTTPException(400, f"Bot is not installed (missing {BOT_PYTHON}). See whatsapp_bot/README.md")
-    with _lock:
+    with _bot_lock():
         if _running():
             return
         if not EMPLOYEES.exists():
             EMPLOYEES.write_text("phone,person_id,name\n", encoding="utf-8")
         STATUS.unlink(missing_ok=True)
-        _revoked = False
+        REVOKED_FILE.unlink(missing_ok=True)
         env = {**os.environ, "ATTENDANCE_API_URL": API_URL, "DEVICE_API_KEY": DEVICE_API_KEY,
                "EMPLOYEES_FILE": str(EMPLOYEES), "BOT_DATA_DIR": str(DATA), "PYTHONUTF8": "1"}
-        log = open(DATA / "process.log", "ab")
-        _proc = subprocess.Popen([BOT_PYTHON, "-m", "bot"], cwd=BOT_DIR, env=env, stdout=log, stderr=log)
+        with open(DATA / "process.log", "ab") as log:
+            proc = subprocess.Popen([BOT_PYTHON, "-m", "bot"], cwd=BOT_DIR, env=env, stdout=log, stderr=log)
+        PID_FILE.write_text(f"{proc.pid} {psutil.Process(proc.pid).create_time()}")
+        WANTED_FILE.touch()
+        _owned_pid = proc.pid
 
 
 def stop_bot() -> None:
-    global _proc
-    with _lock:
-        if _running():
-            if os.name == "nt":
-                # The venv python.exe is a launcher; kill the whole tree or the real bot keeps running.
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(_proc.pid)],
-                               capture_output=True, check=False)
-            else:
-                _proc.terminate()
-            try:
-                _proc.wait(10)
-            except subprocess.TimeoutExpired:
-                _proc.kill()
-        _proc = None
+    global _owned_pid
+    with _bot_lock():
+        proc = _bot_process()
+        if proc:
+            _kill_tree(proc)
+        PID_FILE.unlink(missing_ok=True)
+        _owned_pid = None
+
+
+def shutdown() -> None:
+    """On server shutdown, stop the bot only in the worker that started it, not in every worker."""
+    proc = _bot_process()
+    if _owned_pid is not None and proc is not None and proc.pid == _owned_pid:
+        stop_bot()
 
 
 def autostart() -> None:
@@ -92,7 +161,7 @@ def autostart() -> None:
             pass
 
 
-atexit.register(stop_bot)
+atexit.register(shutdown)
 
 
 @router.get("/status")
@@ -110,10 +179,9 @@ def status(_=Depends(current_hr)):
     if data["state"] == "logged_out" and _running():
         # WhatsApp revoked the link (device removed on the phone). The session is useless now:
         # stop and forget it so the next "Link WhatsApp" shows a fresh QR.
-        global _revoked
         _forget_session()
-        _revoked = True
-    if _revoked and not _running():
+        REVOKED_FILE.touch()
+    if REVOKED_FILE.exists() and not _running():
         data = {"state": "logged_out", "qr": None}
     return {**data, "running": _running(), "installed": installed, "linked": _session_exists(),
             "api_key_set": bool(DEVICE_API_KEY), "mapped": _read_map().__len__()}
@@ -127,6 +195,7 @@ def start(_=Depends(current_hr)):
 
 @router.post("/stop")
 def stop(_=Depends(current_hr)):
+    WANTED_FILE.unlink(missing_ok=True)
     stop_bot()
     return {"ok": True}
 
@@ -145,6 +214,7 @@ def _forget_session() -> None:
 @router.post("/reset")
 def reset(_=Depends(current_hr)):
     """Stop the bot and forget the linked WhatsApp account, so a new QR is needed."""
+    WANTED_FILE.unlink(missing_ok=True)
     _forget_session()
     STATUS.unlink(missing_ok=True)
     return {"ok": True}
@@ -167,19 +237,26 @@ def _read_map() -> dict[int, str]:
 def employees(db: Session = Depends(get_db), _=Depends(current_hr)):
     phones = _read_map()
     return [{"person_id": p.id, "name": p.name, "employee_code": p.employee_code,
-             "phone": phones.get(p.id, "")} for p in db.query(Person).order_by(Person.name)]
+             "phone": phones.get(p.id, ""), "remind_in": p.remind_in or "", "remind_out": p.remind_out or ""}
+            for p in db.query(Person).order_by(Person.name)]
 
 
 class PhoneItem(BaseModel):
     person_id: int
     phone: str
+    remind_in: str | None = None     # own reminder times: "HH:MM", "off", or empty = company default
+    remind_out: str | None = None
 
 
 @router.put("/employees")
 def save_employees(items: list[PhoneItem], db: Session = Depends(get_db), _=Depends(current_hr)):
+    from .botapi import clean_time
     names = {p.id: p.name for p in db.query(Person.id, Person.name)}
     rows, seen = [], set()
     for it in items:
+        if it.person_id in names and (it.remind_in is not None or it.remind_out is not None):
+            person = db.get(Person, it.person_id)
+            person.remind_in, person.remind_out = clean_time(it.remind_in), clean_time(it.remind_out)
         phone = _digits(it.phone)
         if not phone:
             continue  # blank = not authorized
@@ -197,4 +274,5 @@ def save_employees(items: list[PhoneItem], db: Session = Depends(get_db), _=Depe
         w.writerow(["phone", "person_id", "name"])
         w.writerows(rows)
     os.replace(tmp, EMPLOYEES)  # the running bot reloads the file when it changes
+    db.commit()
     return {"saved": len(rows)}

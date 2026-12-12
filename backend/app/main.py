@@ -1,30 +1,38 @@
 import csv
+import hmac
 import io
+import logging
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .config import CORS_ORIGINS, HR_PASSWORD, HR_USERNAME
 import cv2
-from fastapi.responses import Response
 
-from .db import Attendance, Base, Embedding, Person, PersonPhoto, SessionLocal, User, engine, get_db
-from .pipeline import analyze, faces, read_image
-from . import whatsapp_ctl
-from .security import create_token, current_hr, hash_password, hr_or_device, verify_password
+from . import admin_api, alerts, botapi, geo, liveness, migrations, proofs, rules, training, whatsapp_ctl
+from .config import CORS_ORIGINS, DEFAULT_HR_PASSWORD, HR_PASSWORD, HR_USERNAME
+from .db import (Attendance, Embedding, GroupPhoto, Holiday, Leave, Person, PersonPhoto, SessionLocal, Site, User,
+                 engine, get_db)
+from .pipeline import analyze, decode_image, faces, read_image
+from .reports import build_report, daily_rows, payroll_xlsx, ppe_report, ppe_xlsx
+from .worktime import record_scan
+from .security import (authenticate, create_token, current_hr, current_hr_any, hash_password, hr_or_device,
+                       verify_password)
+
+log = logging.getLogger("netkom")
 
 
 @asynccontextmanager
 async def lifespan(_):
-    Base.metadata.create_all(engine)
+    migrations.run(engine)
     with SessionLocal() as db:
         if not db.query(User).filter(User.username == HR_USERNAME).first():
             db.add(User(username=HR_USERNAME, password_hash=hash_password(HR_PASSWORD)))
@@ -32,13 +40,23 @@ async def lifespan(_):
                 db.commit()
             except IntegrityError:  # another worker created it first
                 db.rollback()
+        hr = db.query(User).filter(User.username == HR_USERNAME).first()
+        if hr and verify_password(DEFAULT_HR_PASSWORD, hr.password_hash):
+            log.warning("HR account '%s' still uses the default password; it must be changed at first login.",
+                        HR_USERNAME)
     whatsapp_ctl.autostart()
+    alerts.start_monitor()
     yield
-    whatsapp_ctl.stop_bot()
+    alerts.stop_monitor()
+    whatsapp_ctl.shutdown()
 
 
 app = FastAPI(title="NETKOM Attendance Portal API", lifespan=lifespan)
 app.include_router(whatsapp_ctl.router)
+app.include_router(admin_api.router)
+app.include_router(alerts.router)
+app.include_router(training.router)
+app.include_router(botapi.router)
 from . import bulk_register  # noqa: E402  (registered before /api/register for clarity)
 app.include_router(bulk_register.router)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"],
@@ -58,26 +76,48 @@ class LoginIn(BaseModel):
 
 @app.post("/api/auth/login")
 def login(body: LoginIn, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.username == body.username).first()
-    if not user or not verify_password(body.password, user.password_hash):
-        raise HTTPException(401, "Wrong username or password")
-    return {"token": create_token(user.username), "username": user.username}
+    user = authenticate(db, body.username, body.password)
+    # The default password is published in the README: such a token can only set a new password.
+    must_change = hmac.compare_digest(body.password.encode(), DEFAULT_HR_PASSWORD.encode())
+    return {"token": create_token(user.username, must_change), "username": user.username,
+            "must_change_password": must_change}
 
 
 @app.get("/api/auth/me")
-def me(user: User = Depends(current_hr)):
+def me(user: User = Depends(current_hr_any)):
     return {"username": user.username}
+
+
+class PasswordIn(BaseModel):
+    current_password: str
+    new_password: str
+
+
+@app.post("/api/auth/password")
+def change_password(body: PasswordIn, db: Session = Depends(get_db), user: User = Depends(current_hr_any)):
+    if not verify_password(body.current_password, user.password_hash):
+        raise HTTPException(400, "Current password is wrong")
+    new = body.new_password
+    if len(new) < 10 or len(new) > 200:
+        raise HTTPException(400, "New password must be 10 to 200 characters")
+    if new == DEFAULT_HR_PASSWORD or new == body.current_password:
+        raise HTTPException(400, "Choose a new password, different from the current and the default one")
+    user.password_hash = hash_password(new)
+    db.commit()
+    return {"token": create_token(user.username), "username": user.username}
 
 
 # ---------------------------------------------------------------- people
 @app.get("/api/people")
 def list_people(db: Session = Depends(get_db), _=Depends(current_hr)):
-    rows = (db.query(Person.id, Person.name, Person.employee_code, func.count(Embedding.id), Person.created_at)
+    rows = (db.query(Person.id, Person.name, Person.employee_code, func.count(Embedding.id), Person.created_at,
+                     Person.site_id, Person.shift_id)
             .outerjoin(Embedding, Embedding.person_id == Person.id)
             .group_by(Person.id).order_by(Person.name).all())
     with_photo = {p for (p,) in db.query(PersonPhoto.person_id)}
     return [{"id": i, "name": n, "employee_code": c, "samples": s, "has_photo": i in with_photo,
-             "created_at": t.isoformat(timespec="seconds") if t else None} for i, n, c, s, t in rows]
+             "created_at": t.isoformat(timespec="seconds") if t else None, "site_id": si, "shift_id": sh}
+            for i, n, c, s, t, si, sh in rows]
 
 
 @app.delete("/api/people/{pid}")
@@ -149,54 +189,107 @@ def person_photo(pid: int, db: Session = Depends(get_db), _=Depends(current_hr))
 def dashboard(db: Session = Depends(get_db), _=Depends(current_hr)):
     today = date.today()
     total = db.query(func.count(Person.id)).scalar()
-    todays = (db.query(Attendance, Person.name).join(Person, Person.id == Attendance.person_id)
+    todays = (db.query(Attendance, Person.name, Person.site_id).join(Person, Person.id == Attendance.person_id)
               .filter(Attendance.day == today).order_by(Attendance.check_in.desc()).all())
-    compliant = sum(1 for a, _ in todays if a.ppe and all(a.ppe.values()))
+    compliant = sum(1 for a, _, _ in todays if a.ppe and all(a.ppe.values()))
     start = today - timedelta(days=6)
     counts = dict(db.query(Attendance.day, func.count(Attendance.id))
                   .filter(Attendance.day >= start).group_by(Attendance.day).all())
+    sites = {s.id: s.name for s in db.query(Site)}
+    staff = dict(db.query(Person.site_id, func.count(Person.id)).group_by(Person.site_id).all())
+    by_site: dict[int | None, int] = {sid: 0 for sid in sites}   # every site, even with nobody in yet
+    for a, _, psid in todays:
+        sid = a.site_id or psid
+        by_site[sid] = by_site.get(sid, 0) + 1
+    on_leave = db.query(func.count(func.distinct(Leave.person_id))).filter(
+        Leave.start <= today, Leave.end >= today, Leave.status == "approved").scalar()
     return {
         "today": today.isoformat(), "total_people": total, "present_today": len(todays),
-        "absent_today": max(0, total - len(todays)), "ppe_compliant_today": compliant,
+        "absent_today": max(0, total - len(todays) - on_leave), "on_leave_today": on_leave,
+        "checked_out_today": sum(1 for a, _, _ in todays if a.check_out), "ppe_compliant_today": compliant,
+        "holiday": (db.query(Holiday.name).filter(Holiday.day == today).scalar()),
         "last_7_days": [{"day": (start + timedelta(days=i)).isoformat(),
                          "count": counts.get(start + timedelta(days=i), 0)} for i in range(7)],
+        "by_site": sorted(({"site": sites.get(sid, "No site"), "present": c, "staff": staff.get(sid, 0)}
+                           for sid, c in by_site.items() if c or sid is not None), key=lambda r: r["site"]),
         "recent": [{"person_id": a.person_id, "name": n, "check_in": a.check_in.isoformat(timespec="seconds"),
-                    "source": a.source, "ppe": a.ppe} for a, n in todays[:8]],
+                    "check_out": a.check_out.isoformat(timespec="seconds") if a.check_out else None,
+                    "source": a.source, "ppe": a.ppe} for a, n, _ in todays[:8]],
     }
 
 
 # ---------------------------------------------------------------- attendance helpers
-def mark_present(db: Session, person_id: int, source: str, score=None, ppe=None, day: date | None = None,
-                 when: datetime | None = None):
-    """Idempotent: one record per person per day. Returns (record, created)."""
-    now = when or datetime.now()
-    day = day or now.date()
-    rec = db.query(Attendance).filter_by(person_id=person_id, day=day).first()
-    if rec:
-        return rec, False
-    rec = Attendance(person_id=person_id, day=day, check_in=now, source=source, score=score, ppe=ppe)
-    db.add(rec)
-    try:
-        db.commit()
-    except IntegrityError:  # concurrent request won the race
-        db.rollback()
-        return db.query(Attendance).filter_by(person_id=person_id, day=day).one(), False
-    return rec, True
+def attach_attendance(result: dict, db: Session, source: str, *, check_location=False, lat=None, lon=None,
+                      liveness: str | None = None, enforce_proof=False, proof: tuple[bytes, bool] | None = None,
+                      when: datetime | None = None, checkin_only=False):
+    """Record a check-in or check-out for every recognised person in the analysed image.
+    With check_location, a person outside their site's area is not recorded (see "rejected").
+    With enforce_proof (WhatsApp), a person whose site needs a video is not recorded from a photo.
+    Only the PPE items the person's site requires are stored. proof = (file bytes, is_video) is
+    stored once (if the settings keep proofs) and linked to every record it checked in or out.
+    when: the time the photo was taken (default now); checkin_only: never a check-out."""
+    marked, rejected = [], []
+    base = rules.defaults(db)
+    stored: list[str | None] = []
 
-
-def attach_attendance(result: dict, db: Session, source: str):
-    marked = []
+    def proof_path():
+        if proof is None or not botapi.settings(db)["save_proofs"]:
+            return None
+        if not stored:
+            stored.append(proofs.save(proof[0], proof[1]))
+        return stored[0]
     for p in result["people"]:
         if p["person_id"] is None:
             continue
-        rec, created = mark_present(db, p["person_id"], source, ppe=p["ppe"],
-                                    score=result["faces"][p["face"]]["score"] if p["face"] is not None else None)
-        info = {"person_id": p["person_id"], "name": p["name"], "newly_marked": created,
-                "check_in": rec.check_in.isoformat(timespec="seconds")}
+        person = db.get(Person, p["person_id"])
+        if person is None:
+            continue
+        rule = rules.for_person(db, person, base)
+        if enforce_proof and rule["proof"] == "video" and liveness != "passed":
+            rejected.append({"person_id": person.id, "name": person.name, "ok": False,
+                             "reason": "video_required", "site": rule["site"]})
+            continue
+        where = geo.check(db, person, lat, lon, required=check_location)
+        if not where["ok"]:
+            rejected.append({"person_id": person.id, "name": person.name, **where})
+            continue
+        loc = {"lat": lat, "lon": lon, "distance_m": where["distance_m"]} if lat is not None else None
+        score = result["faces"][p["face"]]["score"] if p["face"] is not None else None
+        rec, action = record_scan(db, person.id, source, score=score, ppe=rules.required_ppe(p["ppe"], rule["ppe_required"]),
+                                  site_id=where["site_id"] or person.site_id, location=loc, liveness=liveness,
+                                  when=when, allow_checkout=not checkin_only)
+        if action in ("check_in", "check_out"):
+            path = proof_path()
+            if path:
+                setattr(rec, "proof_in" if action == "check_in" else "proof_out", path)
+                db.commit()
+        info = {"person_id": person.id, "name": person.name, "action": action,
+                "newly_marked": action == "check_in", "day": rec.day.isoformat(),
+                "check_in": rec.check_in.isoformat(timespec="seconds"),
+                "check_out": rec.check_out.isoformat(timespec="seconds") if rec.check_out else None,
+                "site": where["site"]}
         p["attendance"] = info
         marked.append(info)
     result["attendance"] = marked
+    result["rejected"] = rejected
     return result
+
+
+async def _read_scan(file: UploadFile, turns: int | None):
+    """Image, or a short video (for the liveness check). Returns (image, liveness dict | None, bytes)."""
+    data = await file.read()
+    if liveness.is_video(data):
+        if turns is None:
+            raise HTTPException(400, "Send liveness_turns with a video")
+        res = await run_in_threadpool(liveness.check_video, data, turns)
+        facts = {k: v for k, v in res.items() if k not in ("frame", "message")}
+        log.info("liveness video (%d turns asked): %s", turns, facts)
+        if not res["passed"] and liveness.KEEP_FAILED_DIR:
+            liveness.keep_failed(data, turns, facts)
+        if res["frame"] is None:
+            raise HTTPException(422, f"liveness_failed: {res['reason']}")
+        return res.pop("frame"), res, data
+    return decode_image(data), None, data
 
 
 # ---------------------------------------------------------------- detection
@@ -204,53 +297,198 @@ def attach_attendance(result: dict, db: Session, source: str):
 async def analyze_image(mark_attendance: bool = Form(False), file: UploadFile = File(...),
                         db: Session = Depends(get_db), _=Depends(current_hr)):
     """Identify everyone in the image and check PPE. With mark_attendance=true,
-    every recognised person is marked present for today."""
-    img = await read_image(file)
+    every recognised person is checked in (or out, later in the day)."""
+    data = await file.read()
+    img = decode_image(data)
     result = await run_in_threadpool(analyze, img, db)
     if mark_attendance:
-        attach_attendance(result, db, "image")
+        attach_attendance(result, db, "image", proof=(data, False))
     return result
 
 
 @app.post("/api/attendance/mark")
 async def attendance_mark(request: Request, file: UploadFile = File(...), db: Session = Depends(get_db),
-                          caller: str = Depends(hr_or_device), x_source: str | None = Header(default=None)):
-    """Send an image; every recognised person in it is marked present today.
+                          caller: str = Depends(hr_or_device), x_source: str | None = Header(default=None),
+                          lat: float | None = Form(None), lon: float | None = Form(None),
+                          check_location: bool = Form(False), liveness_turns: int | None = Form(None),
+                          enforce_proof: bool = Form(False), checkin_only: bool = Form(False),
+                          taken_at: float | None = Form(None), group_name: str | None = Form(None)):
+    """Send an image (or a liveness video); every recognised person in it is checked in, or
+    checked out if they checked in earlier today.
     Auth: HR bearer token, or X-API-Key header for devices.
     Devices may send X-Source (e.g. a device name or WhatsApp number) to be shown as the
-    record's source; otherwise the caller's IP address is stored."""
-    img = await read_image(file)
+    record's source; otherwise the caller's IP address is stored.
+    check_location=true (WhatsApp): people whose site has an area must send lat/lon inside it.
+    A video needs liveness_turns and must pass the head-turn check.
+    enforce_proof=true (WhatsApp): people whose site needs a video are refused from a photo.
+    checkin_only=true: a repeat scan is never a check-out (photos posted in a WhatsApp group).
+    taken_at (devices; unix seconds, at most 24 h ago): when the photo was taken.
+    group_name (WhatsApp group photos): the photo is also logged for the WhatsApp group page."""
+    img, live, data = await _read_scan(file, liveness_turns)
+    when = None
+    if taken_at is not None and caller == "device":
+        t = datetime.fromtimestamp(taken_at)
+        if not datetime.now() - timedelta(hours=24) <= t <= datetime.now() + timedelta(minutes=5):
+            raise HTTPException(400, "taken_at must be within the last 24 hours")
+        when = min(t, datetime.now())
+    if live is not None and not live["passed"]:
+        raise HTTPException(422, f"liveness_failed: {live['reason']}")
     result = await run_in_threadpool(analyze, img, db)
     if caller != "device":
         source = "image"
     else:
         source = "".join(c for c in (x_source or "") if c.isprintable()).strip()[:20] \
             or (request.client.host if request.client else "") or "device"
-    return attach_attendance(result, db, source)
+    result["liveness"] = live
+    out = attach_attendance(result, db, source, check_location=check_location, lat=lat, lon=lon,
+                            liveness="passed" if live else "not_checked", enforce_proof=enforce_proof,
+                            proof=(data, live is not None), when=when, checkin_only=checkin_only)
+    if group_name is not None and caller == "device" and live is None:
+        log_group_photo(db, out, data, group_name, when or datetime.now())
+    return out
+
+
+def log_group_photo(db: Session, out: dict, data: bytes, group_name: str, when: datetime) -> None:
+    """Keep a record of a WhatsApp group photo: who was recognised and how many faces were not."""
+    proof = next((r.proof_in for e in out["attendance"] if e["action"] == "check_in"
+                  for r in [db.query(Attendance).filter_by(person_id=e["person_id"], day=date.fromisoformat(e["day"])).first()]
+                  if r and r.proof_in), None)
+    if proof is None and botapi.settings(db)["save_proofs"]:
+        proof = proofs.save(data, False)
+    base = rules.defaults(db)
+    ppe = {}
+    for p in out["people"]:
+        person = db.get(Person, p["person_id"]) if p.get("person_id") is not None else None
+        if person is not None and p.get("ppe") is not None:   # only the items the person's site requires
+            ppe[person.id] = rules.required_ppe(p["ppe"], rules.for_person(db, person, base)["ppe_required"])
+    people = [{"person_id": e["person_id"], "name": e["name"], "action": e["action"], "check_in": e["check_in"],
+               "ppe": ppe.get(e["person_id"])} for e in out["attendance"]]
+    unknown = sum(1 for f in out["faces"] if f.get("person_id") is None)
+    db.add(GroupPhoto(day=when.date(), taken_at=when, group_name=group_name.strip()[:100] or None, proof=proof,
+                      faces=len(out["faces"]), unknown=unknown, people=people))
+    db.commit()
+
+
+@app.get("/api/group/day")
+def group_day(day: date | None = None, db: Session = Depends(get_db), _=Depends(current_hr)):
+    """The WhatsApp group page: photos posted in the watched group(s) on a day, who is present
+    from them, and who was not seen (and who is on leave)."""
+    day = day or date.today()
+    photos = db.query(GroupPhoto).filter(GroupPhoto.day == day).order_by(GroupPhoto.taken_at).all()
+    present: dict[int, dict] = {}
+    for ph in photos:
+        for p in ph.people or []:
+            seen = present.setdefault(p["person_id"], {"person_id": p["person_id"], "name": p["name"],
+                                                       "first_seen": ph.taken_at.isoformat(timespec="seconds"),
+                                                       "photos": 0, "ppe": p.get("ppe")})
+            seen["photos"] += 1
+    on_leave = {lv.person_id: lv.kind for lv in db.query(Leave).filter(
+        Leave.start <= day, Leave.end >= day, Leave.status == "approved")}
+    people = db.query(Person.id, Person.name, Person.employee_code, Person.site_id).order_by(Person.name).all()
+    sites = {s.id: s.name for s in db.query(Site)}
+    not_seen = [{"person_id": i, "name": n, "employee_code": c, "site": sites.get(s), "leave": on_leave.get(i)}
+                for i, n, c, s in people if i not in present]
+    return {
+        "day": day.isoformat(),
+        "groups": botapi.settings(db)["groups"],
+        "photos": [{"id": ph.id, "taken_at": ph.taken_at.isoformat(timespec="seconds"), "group": ph.group_name,
+                    "has_photo": proofs.path(ph.proof) is not None, "faces": ph.faces, "unknown": ph.unknown,
+                    "people": ph.people or []} for ph in photos],
+        "present": sorted(present.values(), key=lambda p: p["first_seen"]),
+        "not_seen": not_seen,
+        "total_people": len(people),
+        "sync": botapi.sync_state(db),
+    }
+
+
+@app.get("/api/group/photos/{photo_id}")
+def group_photo(photo_id: int, db: Session = Depends(get_db), _=Depends(current_hr)):
+    ph = db.get(GroupPhoto, photo_id)
+    f = proofs.path(ph.proof) if ph else None
+    if f is None:
+        raise HTTPException(404, "Photo not stored")
+    return FileResponse(f, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.post("/api/attendance/verify")
 async def attendance_verify(file: UploadFile = File(...), db: Session = Depends(get_db),
-                            caller: str = Depends(hr_or_device)):
-    """Same recognition as /api/attendance/mark but records nothing. Lets integrations
-    (e.g. the WhatsApp bot) check who is in the image before calling mark."""
-    img = await read_image(file)
-    return await run_in_threadpool(analyze, img, db)
+                            caller: str = Depends(hr_or_device), lat: float | None = Form(None),
+                            lon: float | None = Form(None), check_location: bool = Form(False),
+                            liveness_turns: int | None = Form(None)):
+    """Same checks as /api/attendance/mark but records nothing. Lets integrations
+    (e.g. the WhatsApp bot) check who is in the image before calling mark.
+    Adds "liveness" (video only), "group_photos", and per recognised face "location" and "rules"."""
+    img, live, _ = await _read_scan(file, liveness_turns)
+    result = await run_in_threadpool(analyze, img, db)
+    result["liveness"] = live
+    base = rules.defaults(db)
+    result["group_photos"] = bool(base["group_photos"])
+    for f in result["faces"]:
+        if f["person_id"] is not None:
+            person = db.get(Person, f["person_id"])
+            f["location"] = geo.check(db, person, lat, lon, required=check_location) if person else None
+            f["rules"] = rules.for_person(db, person, base) if person else None
+    return result
+
+
+@app.get("/api/attendance/rules/{person_id}")
+def attendance_rules(person_id: int, db: Session = Depends(get_db), _=Depends(hr_or_device)):
+    """What this person must send (photo or video) and wear. Used by the WhatsApp bot."""
+    person = db.get(Person, person_id)
+    if person is None:
+        raise HTTPException(404, "Person not found")
+    return rules.for_person(db, person)
 
 
 class ManualIn(BaseModel):
     person_id: int
     day: date | None = None
+    check_in: str | None = None    # "HH:MM"; default now
+    check_out: str | None = None   # "HH:MM"; may be past midnight for night shifts
+
+
+def _hhmm(value: str, day: date, after: datetime | None = None) -> datetime:
+    try:
+        t = datetime.strptime(value, "%H:%M").time()
+    except ValueError:
+        raise HTTPException(400, "Times must be HH:MM")
+    dt = datetime.combine(day, t)
+    return dt + timedelta(days=1) if after and dt <= after else dt
 
 
 @app.post("/api/attendance/manual")
 def attendance_manual(body: ManualIn, db: Session = Depends(get_db), _=Depends(current_hr)):
+    """HR adds or corrects a day: check-in and/or check-out time."""
     if not db.get(Person, body.person_id):
         raise HTTPException(404, "Person not found")
     day = body.day or date.today()
-    rec, created = mark_present(db, body.person_id, "manual", day=day,
-                                when=datetime.combine(day, datetime.now().time()))
-    return {"person_id": body.person_id, "day": day.isoformat(), "newly_marked": created}
+    rec = db.query(Attendance).filter_by(person_id=body.person_id, day=day).first()
+    created = rec is None
+    if created:
+        when = _hhmm(body.check_in, day) if body.check_in else datetime.combine(day, datetime.now().time())
+        rec = Attendance(person_id=body.person_id, day=day, check_in=when, source="manual")
+        db.add(rec)
+    elif body.check_in:
+        rec.check_in, rec.source = _hhmm(body.check_in, day), "manual"
+    if body.check_out:
+        rec.check_out = _hhmm(body.check_out, day, after=rec.check_in)
+        rec.check_out_source = "manual"
+    db.commit()
+    return {"person_id": body.person_id, "day": day.isoformat(), "newly_marked": created,
+            "check_in": rec.check_in.isoformat(timespec="seconds"),
+            "check_out": rec.check_out.isoformat(timespec="seconds") if rec.check_out else None}
+
+
+@app.get("/api/attendance/proof/{rec_id}/{which}")
+def attendance_proof(rec_id: int, which: str, db: Session = Depends(get_db), _=Depends(current_hr)):
+    """The photo or video a check-in (which=in) or check-out (which=out) was made from."""
+    rec = db.get(Attendance, rec_id)
+    if rec is None or which not in ("in", "out"):
+        raise HTTPException(404, "Not found")
+    f = proofs.path(rec.proof_in if which == "in" else rec.proof_out)
+    if f is None:
+        raise HTTPException(404, "No photo or video stored for this record")
+    return FileResponse(f, media_type=proofs.media_type(f), headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.delete("/api/attendance/{person_id}/{day}")
@@ -270,54 +508,60 @@ def _parse_ids(person_ids: str | None):
         raise HTTPException(400, "person_ids must be comma separated numbers")
 
 
-def _report(db: Session, start: date, end: date, ids):
-    if end < start:
-        raise HTTPException(400, "end is before start")
-    if (end - start).days > 731:
-        raise HTTPException(400, "Range too long (max 2 years)")
-    q = db.query(Person).order_by(Person.name)
-    if ids is not None:
-        q = q.filter(Person.id.in_(ids))
-    people = q.all()
-    recs = db.query(Attendance).filter(Attendance.day >= start, Attendance.day <= end)
-    if ids is not None:
-        recs = recs.filter(Attendance.person_id.in_(ids))
-    by_person = {}
-    for r in recs.order_by(Attendance.day):
-        by_person.setdefault(r.person_id, []).append(r)
-    days = max(0, (min(end, date.today()) - start).days + 1)
-    out = []
-    for p in people:
-        rs = by_person.get(p.id, [])
-        out.append({"id": p.id, "name": p.name, "employee_code": p.employee_code,
-                    "present": len(rs), "days": days,
-                    "percent": round(100 * len(rs) / days, 1) if days else 0.0,
-                    "records": [{"day": r.day.isoformat(), "check_in": r.check_in.isoformat(timespec="seconds"),
-                                 "source": r.source, "ppe": r.ppe} for r in rs]})
-    return {"start": start.isoformat(), "end": end.isoformat(), "days": days, "people": out}
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _download(data: bytes, media: str, name: str):
+    return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @app.get("/api/attendance/report")
-def attendance_report(start: date, end: date, person_ids: str | None = Query(None),
+def attendance_report(start: date, end: date, person_ids: str | None = Query(None), site_id: int | None = None,
                       db: Session = Depends(get_db), _=Depends(current_hr)):
-    """Attendance for one or many people over any date range (week/month/year = pick the range)."""
-    return _report(db, start, end, _parse_ids(person_ids))
+    """Attendance, hours, late and overtime for one or many people over any date range."""
+    return build_report(db, start, end, _parse_ids(person_ids), site_id)
 
 
 @app.get("/api/attendance/export.csv")
-def attendance_csv(start: date, end: date, person_ids: str | None = Query(None),
+def attendance_csv(start: date, end: date, person_ids: str | None = Query(None), site_id: int | None = None,
                    db: Session = Depends(get_db), _=Depends(current_hr)):
-    rep = _report(db, start, end, _parse_ids(person_ids))
+    rep = build_report(db, start, end, _parse_ids(person_ids), site_id)
     buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["person_id", "name", "employee_code", "day", "check_in", "source",
-                "helmet", "safety_shoes", "safety_jacket", "blue_shirt"])
-    for p in rep["people"]:
-        for r in p["records"]:
-            ppe = r["ppe"] or {}
-            w.writerow([p["id"], p["name"], p["employee_code"] or "", r["day"], r["check_in"], r["source"],
-                        *[ppe.get(k, "") for k in ("helmet", "safety_shoes", "safety_jacket", "blue_shirt")]])
-    buf.seek(0)
-    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
-                             headers={"Content-Disposition": f'attachment; filename="attendance_{start}_{end}.csv"'})
+    csv.writer(buf).writerows(daily_rows(rep))
+    return _download(buf.getvalue().encode("utf-8-sig"), "text/csv", f"attendance_{start}_{end}.csv")
 
+
+@app.get("/api/attendance/export.xlsx")
+def attendance_xlsx(start: date, end: date, person_ids: str | None = Query(None), site_id: int | None = None,
+                    db: Session = Depends(get_db), _=Depends(current_hr)):
+    """Payroll workbook: summary per employee, daily log, and PPE misses."""
+    rep = build_report(db, start, end, _parse_ids(person_ids), site_id)
+    data = payroll_xlsx(rep, ppe_report(db, start, end, site_id))
+    return _download(data, XLSX, f"payroll_{start}_{end}.xlsx")
+
+
+@app.get("/api/reports/ppe")
+def ppe_summary(start: date, end: date, site_id: int | None = None, db: Session = Depends(get_db),
+                _=Depends(current_hr)):
+    return ppe_report(db, start, end, site_id)
+
+
+@app.get("/api/reports/ppe.xlsx")
+def ppe_download(start: date, end: date, site_id: int | None = None, db: Session = Depends(get_db),
+                 _=Depends(current_hr)):
+    return _download(ppe_xlsx(ppe_report(db, start, end, site_id)), XLSX, f"ppe_{start}_{end}.xlsx")
+
+
+# ---------------------------------------------------------------- built portal (frontend/dist)
+# When the Vue app has been built (npm run build), the API serves it too, so one process on one
+# port is the whole portal (used by run_server.bat, the always-on mode). Docker uses nginx instead.
+_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if (_DIST / "index.html").is_file():
+    @app.get("/{path:path}", include_in_schema=False)
+    def portal(path: str):
+        if path.startswith("api/") or path == "api":
+            raise HTTPException(404, "Not Found")
+        f = (_DIST / path).resolve()
+        if path and f.is_file() and _DIST in f.parents:
+            return FileResponse(f)
+        return FileResponse(_DIST / "index.html", headers={"Cache-Control": "no-cache"})

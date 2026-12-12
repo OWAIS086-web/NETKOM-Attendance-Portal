@@ -25,7 +25,13 @@ TOKEN_HOURS = int(os.getenv("TOKEN_HOURS", "12"))
 
 # First HR account, created on startup when it does not exist yet.
 HR_USERNAME = os.getenv("HR_USERNAME", "hr")
-HR_PASSWORD = os.getenv("HR_PASSWORD", "ChangeMe123!")
+DEFAULT_HR_PASSWORD = "ChangeMe123!"  # published in the README: must be changed at first login
+HR_PASSWORD = os.getenv("HR_PASSWORD", DEFAULT_HR_PASSWORD)
+
+# Login lockout: after LOGIN_MAX_FAILS wrong passwords for one user name within
+# LOGIN_LOCK_MINUTES, further attempts for that name are refused until the window passes.
+LOGIN_MAX_FAILS = int(os.getenv("LOGIN_MAX_FAILS", "5"))
+LOGIN_LOCK_MINUTES = int(os.getenv("LOGIN_LOCK_MINUTES", "15"))
 
 # Optional key so cameras/other systems can post attendance images without a login.
 DEVICE_API_KEY = os.getenv("DEVICE_API_KEY", "")

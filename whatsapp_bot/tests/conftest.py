@@ -20,7 +20,8 @@ PID = 7
 def cfg(tmp_path):
     (tmp_path / "e.csv").write_text(f"phone,person_id,name\n+{PHONE},{PID},Ali\n923009999999,8,Sara\n")
     return Config(api_base_url="http://localhost:8000", api_key="k", employees_file=tmp_path / "e.csv",
-                  data_dir=tmp_path, max_image_bytes=1024 * 1024, max_images_per_hour=3, reply_to_unauthorized=False)
+                  data_dir=tmp_path, max_image_bytes=1024 * 1024, max_images_per_hour=3, reply_to_unauthorized=False,
+                  require_liveness=False)
 
 
 class FakeBackend:
@@ -34,8 +35,39 @@ class FakeBackend:
         self.sources = []
         self.fail_verify = None
         self.mark_entries = None
+        self.rules = None          # None: backend has no rules endpoint -> bot uses its config
+        self.group_photos = False
+        self.rule_calls = 0
+        self.settings = {"groups": ["UAE NETKOM HSE PROGRAM"], "group_attendance": True}
+        self.outbox = {"messages": [], "contact_days": 30}
+        self.sent = []
+        self.leaves = []
+        self.reminder = {"check_in": "08:00", "check_out": "17:00", "own": [None, None], "enabled": True}
+        self.mark_fields = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/api/bot/"):
+            body = json.loads(request.content) if request.content else None
+            if path == "/api/bot/settings":
+                return httpx.Response(200, json=self.settings)
+            if path == "/api/bot/outbox":
+                return httpx.Response(200, json=self.outbox)
+            if path == "/api/bot/outbox/sent":
+                self.sent.extend(body)
+                return httpx.Response(200, json={"ok": True})
+            if path == "/api/bot/leave":
+                self.leaves.append(body)
+                return httpx.Response(200, json={"id": 1, **body, "status": "pending"})
+            if path.startswith("/api/bot/reminders/"):
+                if request.method == "PUT":
+                    self.reminder = {"check_in": body["check_in"] or "08:00", "check_out": body["check_out"] or "17:00",
+                                     "own": [body["check_in"], body["check_out"]], "enabled": True}
+                return httpx.Response(200, json=self.reminder)
+            return httpx.Response(404)
+        if "/api/attendance/rules/" in request.url.path:
+            self.rule_calls += 1
+            return httpx.Response(200, json=self.rules) if self.rules else httpx.Response(404)
         self.calls.append(request.url.path)
         assert request.headers["x-api-key"] == "k"
         assert b"filename=" in request.content
@@ -45,8 +77,9 @@ class FakeBackend:
             faces = [{"person_id": self.verify_person, "known": self.verify_person is not None,
                       "name": "x", "score": .9}] * self.faces
             faces += [{"person_id": None, "known": False, "score": .1}] * self.extra_unknown
-            return httpx.Response(200, json={"faces": faces, "people": []})
+            return httpx.Response(200, json={"faces": faces, "people": [], "group_photos": self.group_photos})
         self.sources.append(request.headers.get('x-source'))
+        self.mark_fields.append(request.content)
         entries = self.mark_entries if self.mark_entries is not None else [
             {"person_id": PID, "name": "Ali", "newly_marked": self.newly, "check_in": "2025-01-02T08:30:00"}]
         return httpx.Response(200, json={"faces": [], "attendance": entries,

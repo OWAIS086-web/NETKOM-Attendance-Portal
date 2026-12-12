@@ -13,7 +13,10 @@ const router = createRouter({
     { path: '/detect', component: () => import('./views/Detect.vue') },
     { path: '/register', component: () => import('./views/Register.vue') },
     { path: '/whatsapp', component: () => import('./views/WhatsApp.vue') },
+    { path: '/group', component: () => import('./views/GroupAttendance.vue') },
     { path: '/attendance', component: () => import('./views/Attendance.vue') },
+    { path: '/ppe', component: () => import('./views/PPEReport.vue') },
+    { path: '/settings', component: () => import('./views/Settings.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/dashboard' },
   ],
 })

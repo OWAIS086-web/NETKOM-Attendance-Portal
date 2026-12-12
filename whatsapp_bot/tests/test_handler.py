@@ -73,7 +73,7 @@ def test_invalid_type_and_size(handler, backend, cfg):
 
 
 def test_groups_own_messages_ignored(handler, backend):
-    assert handler.handle(make_msg(handler, is_group=True)) == "ignored"
+    assert handler.handle(make_msg(handler, is_group=True)) == "ignored"      # not a watched group
     assert handler.handle(make_msg(handler, from_me=True)) == "ignored"
     assert backend.calls == []
 

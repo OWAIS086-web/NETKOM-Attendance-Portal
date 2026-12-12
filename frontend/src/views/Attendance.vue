@@ -1,8 +1,11 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
-import { api, ymd, sourceLabel } from '../api'
+import { api, ymd, sourceLabel, download, hm, PPE_ITEMS } from '../api'
+import AuthMedia from '../components/AuthMedia.vue'
 
 const people = ref([])
+const sites = ref([])
+const siteId = ref('')            // '' = all sites
 const selected = ref([])          // empty = everyone
 const search = ref('')
 const period = ref('month')       // week | month | year | custom
@@ -45,7 +48,8 @@ const filtered = computed(() => people.value.filter((p) => p.name.toLowerCase().
 const query = computed(() => {
   const [s, e] = range.value
   const ids = selected.value.length ? `&person_ids=${selected.value.join(',')}` : ''
-  return `start=${ymd(s)}&end=${ymd(e)}${ids}`
+  const site = siteId.value ? `&site_id=${siteId.value}` : ''
+  return `start=${ymd(s)}&end=${ymd(e)}${ids}${site}`
 })
 
 async function load() {
@@ -75,25 +79,37 @@ const monthKeys = computed(() => {
 })
 const today = ymd(new Date())
 
-function presentSet(p) { return new Set(p.records.map((r) => r.day)) }
 function monthCount(p, key) { return p.records.filter((r) => r.day.startsWith(key)).length }
-
-async function download() {
-  const blob = await api.blob(`/api/attendance/export.csv?${query.value}`)
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = `attendance_${ymd(range.value[0])}_${ymd(range.value[1])}.csv`
-  a.click()
+// Day cell: status from the report calendar (present, absent, leave:<kind>, holiday, off, pending)
+const STATUS = { present: ['yes', '✔', 'Present'], absent: ['no', '', 'Absent'], holiday: ['hol', 'H', 'Holiday'],
+  off: ['off', '', 'Day off'], pending: ['future', '', 'Today'] }
+function cell(p, d) {
+  const st = p.calendar[d]
+  if (!st) return ['future', '', '']
+  if (st.startsWith('leave:')) return ['leave', 'L', 'Leave: ' + st.slice(6)]
+  return STATUS[st] || ['future', '', st]
+}
+const fileName = (ext) => `attendance_${ymd(range.value[0])}_${ymd(range.value[1])}.${ext}`
+function exportFile(kind) {
+  const url = kind === 'xlsx' ? `/api/attendance/export.xlsx?${query.value}` : `/api/attendance/export.csv?${query.value}`
+  download(url, kind === 'xlsx' ? fileName('xlsx').replace('attendance', 'payroll') : fileName('csv')).catch((e) => (error.value = e.message))
 }
 
+// The photo / video a check-in or check-out was made from
+const proof = ref(null)   // { url, title }
+const showProof = (p, r, which) => (proof.value = {
+  url: `/api/attendance/proof/${r.id}/${which}`,
+  title: `${p.name}, ${r.day}: check-${which} ${(which === 'in' ? r.check_in : r.check_out || '').slice(11, 16)}`,
+})
+
 const single = computed(() => (report.value?.people.length === 1 ? report.value.people[0] : null))
-const ppeText = (p) => (p ? ['helmet', 'safety_jacket', 'blue_shirt', 'safety_shoes'].map((k) => (p[k] ? '✔' : '✘')).join(' ') : '')
+const ppeText = (p) => (p ? PPE_ITEMS.filter((i) => i.key in p).map((i) => `${p[i.key] ? '✔' : '✘'} ${i.label}`).join(' · ') : 'No PPE check')
 
 onMounted(async () => {
-  people.value = await api.get('/api/people')
+  ;[people.value, sites.value] = await Promise.all([api.get('/api/people'), api.get('/api/sites')])
   load()
 })
-watch([range, selected], load, { deep: true })
+watch([range, selected, siteId], load, { deep: true })
 </script>
 
 <template>
@@ -113,7 +129,11 @@ watch([range, selected], load, { deep: true })
       <div v-else class="nav dates">
         <input type="date" v-model="customStart" aria-label="Start date" /><span class="muted">to</span><input type="date" v-model="customEnd" aria-label="End date" />
       </div>
-      <button class="ghost csv" :disabled="!report" @click="download">Download CSV</button>
+      <select v-model="siteId" aria-label="Site"><option value="">All sites</option><option v-for="s in sites" :key="s.id" :value="s.id">{{ s.name }}</option></select>
+      <div class="csv row">
+        <button class="ghost" :disabled="!report" @click="exportFile('csv')">CSV</button>
+        <button :disabled="!report" @click="exportFile('xlsx')">Payroll Excel</button>
+      </div>
     </div>
   </div>
 
@@ -138,10 +158,15 @@ watch([range, selected], load, { deep: true })
           <h3>Summary</h3>
           <p v-if="!report.people.length" class="muted">No people.</p>
           <div v-else class="summary-wrap"><table>
-            <thead><tr><th>Name</th><th>Present</th><th class="hide-sm">Days in range</th><th>Attendance</th></tr></thead>
+            <thead><tr><th>Name</th><th>Present</th><th class="hide-sm">Working days</th><th class="hide-sm">Absent</th><th class="hide-sm">Leave</th>
+              <th class="hide-sm">Late</th><th class="hide-sm">Hours</th><th class="hide-sm">Overtime</th><th>Attendance</th></tr></thead>
             <tbody>
               <tr v-for="p in report.people" :key="p.id">
-                <td>{{ p.name }}</td><td>{{ p.present }}<span class="show-sm muted">/{{ report.days }}</span></td><td class="hide-sm">{{ report.days }}</td>
+                <td>{{ p.name }}<small v-if="p.site || p.shift" class="muted sub">{{ [p.site, p.shift].filter(Boolean).join(' · ') }}</small></td>
+                <td>{{ p.present }}<span class="show-sm muted">/{{ p.days }}</span></td><td class="hide-sm">{{ p.days }}</td>
+                <td class="hide-sm" :class="{ err: p.absent }">{{ p.absent }}</td><td class="hide-sm">{{ p.leave_days }}</td>
+                <td class="hide-sm" :class="{ warn: p.late_days }">{{ p.late_days ? `${p.late_days}× (${hm(p.late_min)})` : '–' }}</td>
+                <td class="hide-sm">{{ hm(p.worked_min) }}</td><td class="hide-sm">{{ p.overtime_min ? hm(p.overtime_min) : '–' }}</td>
                 <td><div class="bar"><i :style="{ width: p.percent + '%' }" /></div> {{ p.percent }}%</td>
               </tr>
             </tbody>
@@ -150,6 +175,7 @@ watch([range, selected], load, { deep: true })
 
         <div v-if="report.people.length" class="panel scroll">
           <h3>{{ monthly ? 'By month' : 'By day' }}</h3>
+          <p v-if="!monthly" class="legend muted"><i class="yes" /> present <i class="no" /> absent <i class="leave" /> leave <i class="hol" /> holiday <i class="off" /> day off</p>
           <table class="gridtable">
             <thead>
               <tr>
@@ -163,9 +189,7 @@ watch([range, selected], load, { deep: true })
                 <td>{{ p.name }}</td>
                 <template v-if="monthly"><td v-for="m in monthKeys" :key="m">{{ monthCount(p, m) || '–' }}</td></template>
                 <template v-else>
-                  <td v-for="d in dayList" :key="d" :class="presentSet(p).has(d) ? 'yes' : d <= today ? 'no' : 'future'">
-                    {{ presentSet(p).has(d) ? '✔' : '' }}
-                  </td>
+                  <td v-for="d in dayList" :key="d" :class="cell(p, d)[0]" :title="cell(p, d)[2]">{{ cell(p, d)[1] }}</td>
                 </template>
               </tr>
             </tbody>
@@ -176,15 +200,32 @@ watch([range, selected], load, { deep: true })
           <h3>{{ single.name }}: log</h3>
           <p v-if="!single.records.length" class="muted">No attendance in this range.</p>
           <div v-else class="summary-wrap"><table>
-            <thead><tr><th>Date</th><th>Check-in</th><th>Source</th><th>Helmet · Jacket · Shirt · Shoes</th></tr></thead>
+            <thead><tr><th>Date</th><th>In</th><th>Out</th><th>Hours</th><th>Late</th><th>Overtime</th><th>Site</th><th>Source</th><th>PPE (required items)</th><th>Photo / video</th></tr></thead>
             <tbody>
               <tr v-for="r in single.records" :key="r.day">
-                <td>{{ r.day }}</td><td>{{ r.check_in.slice(11, 16) }}</td><td>{{ sourceLabel(r.source) }}</td><td>{{ ppeText(r.ppe) }}</td>
+                <td>{{ r.day }}<small v-if="r.day_type !== 'workday'" class="muted"> ({{ r.day_type }})</small></td>
+                <td>{{ r.check_in.slice(11, 16) }}</td><td>{{ r.check_out ? r.check_out.slice(11, 16) : '–' }}</td>
+                <td>{{ hm(r.worked_min) || '–' }}</td><td :class="{ warn: r.late_min }">{{ r.late_min ? r.late_min + ' min' : '–' }}</td>
+                <td>{{ r.overtime_min ? hm(r.overtime_min) : '–' }}</td><td>{{ r.site || '' }}</td>
+                <td>{{ sourceLabel(r.source) }}<span v-if="r.liveness === 'passed'" class="badge ok" title="Live video check passed">live</span></td>
+                <td>{{ ppeText(r.ppe) }}</td>
+                <td class="nowrap">
+                  <button v-if="r.proof_in" class="ghost tiny" @click="showProof(single, r, 'in')">In</button>
+                  <button v-if="r.proof_out" class="ghost tiny" @click="showProof(single, r, 'out')">Out</button>
+                  <span v-if="!r.proof_in && !r.proof_out" class="muted">–</span>
+                </td>
               </tr>
             </tbody>
           </table></div>
         </div>
       </template>
+    </div>
+  </div>
+
+  <div v-if="proof" class="modal" @click.self="proof = null">
+    <div class="panel modal-box">
+      <div class="modal-head"><b>{{ proof.title }}</b><button class="ghost tiny" @click="proof = null">Close</button></div>
+      <AuthMedia :src="proof.url" :alt="proof.title" />
     </div>
   </div>
 </template>
@@ -200,6 +241,14 @@ watch([range, selected], load, { deep: true })
 .gridtable td:first-child, .gridtable th:first-child { text-align: left; white-space: nowrap; position: sticky; left: 0; background: var(--panel); }
 .gridtable td.yes { background: #14532d; color: #86efac; }
 .gridtable td.no { background: #3b1219; }
+.gridtable td.leave { background: #1e3a8a; color: #bfdbfe; }
+.gridtable td.hol { background: #4a3a0b; color: #fde68a; }
+.gridtable td.off { background: #0b1d1f; }
+.legend { font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
+.legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 3px; vertical-align: middle; }
+.legend i.yes { background: #14532d; } .legend i.no { background: #3b1219; } .legend i.leave { background: #1e3a8a; }
+.legend i.hol { background: #4a3a0b; } .legend i.off { background: #0b1d1f; border: 1px solid var(--line); }
+.sub { display: block; font-size: 11px; }
 .gridtable th.today { color: var(--acc); }
 .summary-wrap { overflow-x: auto; }
 .show-sm { display: none; }
@@ -212,6 +261,11 @@ watch([range, selected], load, { deep: true })
 .nav b { min-width: 120px; text-align: center; white-space: nowrap; }
 .nav.dates input { min-width: 0; }
 .csv { margin-left: auto; }
+.nowrap { white-space: nowrap; }
+button.tiny { padding: 4px 10px; font-size: 12px; margin-right: 4px; }
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: flex; align-items: center; justify-content: center; z-index: 100; padding: 16px; }
+.modal-box { max-width: min(900px, 100%); width: auto; margin: 0; }
+.modal-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
 @media (max-width: 640px) {
   .seg { display: flex; width: 100%; } .seg button { flex: 1; padding: 8px 4px; }
   .nav { width: 100%; justify-content: space-between; } .nav.dates input { flex: 1; }

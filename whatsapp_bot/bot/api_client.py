@@ -34,12 +34,14 @@ class AttendanceApi:
             base_url=base_url, headers={"X-API-Key": api_key}, timeout=timeout)
         self._retries = retries
 
-    def _post_image(self, path: str, image: Path, content_type: str, headers: dict | None = None) -> dict:
+    def _post_image(self, path: str, image: Path, content_type: str, headers: dict | None = None,
+                    fields: dict | None = None) -> dict:
         last: Exception | None = None
         for attempt in range(self._retries + 1):
             try:
                 with image.open("rb") as fh:
-                    r = self._client.post(path, files={"file": (image.name, fh, content_type)}, headers=headers)
+                    r = self._client.post(path, files={"file": (image.name, fh, content_type)}, headers=headers,
+                                          data={k: str(v) for k, v in (fields or {}).items() if v is not None})
             except httpx.TransportError as exc:  # timeouts, connection errors
                 last = exc
             else:
@@ -62,14 +64,63 @@ class AttendanceApi:
                 time.sleep(min(2 ** attempt, 5))
         raise ApiError(f"backend request failed: {last}")
 
-    def verify(self, image: Path, content_type: str) -> dict:
-        """Run recognition without recording attendance (POST /api/attendance/verify)."""
-        return self._post_image("/api/attendance/verify", image, content_type)
+    def verify(self, image: Path, content_type: str, **fields) -> dict:
+        """Run recognition (and liveness / location checks) without recording (POST /api/attendance/verify).
+        fields: lat, lon, check_location, liveness_turns."""
+        return self._post_image("/api/attendance/verify", image, content_type, fields=fields)
 
-    def mark(self, image: Path, content_type: str, source: str | None = None) -> dict:
-        """Record attendance via the existing endpoint (POST /api/attendance/mark)."""
+    def mark(self, image: Path, content_type: str, source: str | None = None, **fields) -> dict:
+        """Check in or out (POST /api/attendance/mark)."""
         headers = {"X-Source": source} if source else None  # shown as "Source" in the portal
-        return self._post_image("/api/attendance/mark", image, content_type, headers)
+        return self._post_image("/api/attendance/mark", image, content_type, headers, fields=fields)
+
+    def _json(self, method: str, path: str, body=None):
+        try:
+            r = self._client.request(method, path, json=body)
+        except httpx.TransportError as exc:
+            raise ApiError(f"backend request failed: {exc}") from exc
+        if r.status_code == 401:
+            raise ApiAuthError("API key rejected by backend")
+        if 400 <= r.status_code < 500:
+            try:
+                detail = str(r.json().get("detail", ""))
+            except ValueError:
+                detail = r.text[:200]
+            raise ImageRejected(r.status_code, detail)
+        if r.status_code != 200:
+            raise ApiError(f"backend HTTP {r.status_code}")
+        try:
+            return r.json()
+        except ValueError as exc:
+            raise ApiError("backend returned invalid JSON") from exc
+
+    def rules(self, person_id: int) -> dict:
+        """What this employee must send (photo or video) and wear (GET /api/attendance/rules/{id})."""
+        return self._json("GET", f"/api/attendance/rules/{int(person_id)}")
+
+    def settings(self) -> dict:
+        """Bot settings from the portal: reminders, watched groups (GET /api/bot/settings)."""
+        return self._json("GET", "/api/bot/settings")
+
+    def outbox(self) -> dict:
+        """Reminders / notices to send now: {"messages": [{id, person_id, phone, text}], "contact_days"}."""
+        return self._json("GET", "/api/bot/outbox")
+
+    def outbox_sent(self, items: list[dict]) -> None:
+        self._json("POST", "/api/bot/outbox/sent", items)
+
+    def group_sync_done(self, requested_at: str, note: str) -> None:
+        self._json("POST", "/api/bot/group-sync/done", {"requested_at": requested_at, "note": note[:300]})
+
+    def reminders(self, person_id: int) -> dict:
+        return self._json("GET", f"/api/bot/reminders/{int(person_id)}")
+
+    def set_reminders(self, person_id: int, check_in: str | None, check_out: str | None) -> dict:
+        return self._json("PUT", f"/api/bot/reminders/{int(person_id)}", {"check_in": check_in, "check_out": check_out})
+
+    def request_leave(self, person_id: int, start: str, end: str, kind: str, note: str | None) -> dict:
+        return self._json("POST", "/api/bot/leave", {"person_id": int(person_id), "start": start, "end": end,
+                                                      "kind": kind, "note": note})
 
     def close(self) -> None:
         self._client.close()
