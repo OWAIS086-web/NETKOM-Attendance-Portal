@@ -17,11 +17,11 @@ from sqlalchemy.orm import Session
 
 import cv2
 
-from . import admin_api, alerts, botapi, geo, liveness, migrations, proofs, rules, training, whatsapp_ctl
+from . import admin_api, alerts, botapi, liveness, migrations, proofs, rules, training, whatsapp_ctl
 from .config import CORS_ORIGINS, DEFAULT_HR_PASSWORD, HR_PASSWORD, HR_USERNAME
-from .db import (Attendance, Embedding, GroupPhoto, Holiday, Leave, Person, PersonPhoto, SessionLocal, Site, User,
+from .db import (Attendance, Embedding, GroupPhoto, Person, PersonPhoto, SessionLocal, User,
                  engine, get_db)
-from .pipeline import analyze, decode_image, faces, read_image
+from .pipeline import analyze, decode_image, faces, identify, read_image
 from .reports import build_report, daily_rows, payroll_xlsx, ppe_report, ppe_xlsx
 from .worktime import record_scan
 from .security import (authenticate, create_token, current_hr, current_hr_any, hash_password, hr_or_device,
@@ -110,14 +110,13 @@ def change_password(body: PasswordIn, db: Session = Depends(get_db), user: User 
 # ---------------------------------------------------------------- people
 @app.get("/api/people")
 def list_people(db: Session = Depends(get_db), _=Depends(current_hr)):
-    rows = (db.query(Person.id, Person.name, Person.employee_code, func.count(Embedding.id), Person.created_at,
-                     Person.site_id, Person.shift_id)
+    rows = (db.query(Person.id, Person.name, Person.employee_code, func.count(Embedding.id), Person.created_at)
             .outerjoin(Embedding, Embedding.person_id == Person.id)
             .group_by(Person.id).order_by(Person.name).all())
     with_photo = {p for (p,) in db.query(PersonPhoto.person_id)}
     return [{"id": i, "name": n, "employee_code": c, "samples": s, "has_photo": i in with_photo,
-             "created_at": t.isoformat(timespec="seconds") if t else None, "site_id": si, "shift_id": sh}
-            for i, n, c, s, t, si, sh in rows]
+             "created_at": t.isoformat(timespec="seconds") if t else None}
+            for i, n, c, s, t in rows]
 
 
 @app.delete("/api/people/{pid}")
@@ -189,32 +188,21 @@ def person_photo(pid: int, db: Session = Depends(get_db), _=Depends(current_hr))
 def dashboard(db: Session = Depends(get_db), _=Depends(current_hr)):
     today = date.today()
     total = db.query(func.count(Person.id)).scalar()
-    todays = (db.query(Attendance, Person.name, Person.site_id).join(Person, Person.id == Attendance.person_id)
+    todays = (db.query(Attendance, Person.name).join(Person, Person.id == Attendance.person_id)
               .filter(Attendance.day == today).order_by(Attendance.check_in.desc()).all())
-    compliant = sum(1 for a, _, _ in todays if a.ppe and all(a.ppe.values()))
+    compliant = sum(1 for a, _ in todays if a.ppe and all(a.ppe.values()))
     start = today - timedelta(days=6)
     counts = dict(db.query(Attendance.day, func.count(Attendance.id))
                   .filter(Attendance.day >= start).group_by(Attendance.day).all())
-    sites = {s.id: s.name for s in db.query(Site)}
-    staff = dict(db.query(Person.site_id, func.count(Person.id)).group_by(Person.site_id).all())
-    by_site: dict[int | None, int] = {sid: 0 for sid in sites}   # every site, even with nobody in yet
-    for a, _, psid in todays:
-        sid = a.site_id or psid
-        by_site[sid] = by_site.get(sid, 0) + 1
-    on_leave = db.query(func.count(func.distinct(Leave.person_id))).filter(
-        Leave.start <= today, Leave.end >= today, Leave.status == "approved").scalar()
     return {
         "today": today.isoformat(), "total_people": total, "present_today": len(todays),
-        "absent_today": max(0, total - len(todays) - on_leave), "on_leave_today": on_leave,
-        "checked_out_today": sum(1 for a, _, _ in todays if a.check_out), "ppe_compliant_today": compliant,
-        "holiday": (db.query(Holiday.name).filter(Holiday.day == today).scalar()),
+        "absent_today": max(0, total - len(todays)),
+        "checked_out_today": sum(1 for a, _ in todays if a.check_out), "ppe_compliant_today": compliant,
         "last_7_days": [{"day": (start + timedelta(days=i)).isoformat(),
                          "count": counts.get(start + timedelta(days=i), 0)} for i in range(7)],
-        "by_site": sorted(({"site": sites.get(sid, "No site"), "present": c, "staff": staff.get(sid, 0)}
-                           for sid, c in by_site.items() if c or sid is not None), key=lambda r: r["site"]),
         "recent": [{"person_id": a.person_id, "name": n, "check_in": a.check_in.isoformat(timespec="seconds"),
                     "check_out": a.check_out.isoformat(timespec="seconds") if a.check_out else None,
-                    "source": a.source, "ppe": a.ppe} for a, n, _ in todays[:8]],
+                    "source": a.source, "ppe": a.ppe} for a, n in todays[:8]],
     }
 
 
@@ -223,9 +211,9 @@ def attach_attendance(result: dict, db: Session, source: str, *, check_location=
                       liveness: str | None = None, enforce_proof=False, proof: tuple[bytes, bool] | None = None,
                       when: datetime | None = None, checkin_only=False):
     """Record a check-in or check-out for every recognised person in the analysed image.
-    With check_location, a person outside their site's area is not recorded (see "rejected").
-    With enforce_proof (WhatsApp), a person whose site needs a video is not recorded from a photo.
-    Only the PPE items the person's site requires are stored. proof = (file bytes, is_video) is
+    A shared location (lat/lon) is stored with the record; it is not checked (sites were removed).
+    With enforce_proof (WhatsApp), a photo is refused when the company rule asks for a video.
+    Only the required PPE items are stored. proof = (file bytes, is_video) is
     stored once (if the settings keep proofs) and linked to every record it checked in or out.
     when: the time the photo was taken (default now); checkin_only: never a check-out."""
     marked, rejected = [], []
@@ -245,18 +233,14 @@ def attach_attendance(result: dict, db: Session, source: str, *, check_location=
         if person is None:
             continue
         rule = rules.for_person(db, person, base)
-        if enforce_proof and rule["proof"] == "video" and liveness != "passed":
+        if enforce_proof and rule["proof"] == "video" and liveness not in ("passed", "no_turn"):
             rejected.append({"person_id": person.id, "name": person.name, "ok": False,
-                             "reason": "video_required", "site": rule["site"]})
+                             "reason": "video_required", "site": None})
             continue
-        where = geo.check(db, person, lat, lon, required=check_location)
-        if not where["ok"]:
-            rejected.append({"person_id": person.id, "name": person.name, **where})
-            continue
-        loc = {"lat": lat, "lon": lon, "distance_m": where["distance_m"]} if lat is not None else None
+        loc = {"lat": lat, "lon": lon} if lat is not None and lon is not None else None
         score = result["faces"][p["face"]]["score"] if p["face"] is not None else None
         rec, action = record_scan(db, person.id, source, score=score, ppe=rules.required_ppe(p["ppe"], rule["ppe_required"]),
-                                  site_id=where["site_id"] or person.site_id, location=loc, liveness=liveness,
+                                  location=loc, liveness=liveness,
                                   when=when, allow_checkout=not checkin_only)
         if action in ("check_in", "check_out"):
             path = proof_path()
@@ -267,7 +251,7 @@ def attach_attendance(result: dict, db: Session, source: str, *, check_location=
                 "newly_marked": action == "check_in", "day": rec.day.isoformat(),
                 "check_in": rec.check_in.isoformat(timespec="seconds"),
                 "check_out": rec.check_out.isoformat(timespec="seconds") if rec.check_out else None,
-                "site": where["site"]}
+                "site": None}
         p["attendance"] = info
         marked.append(info)
     result["attendance"] = marked
@@ -318,9 +302,9 @@ async def attendance_mark(request: Request, file: UploadFile = File(...), db: Se
     Auth: HR bearer token, or X-API-Key header for devices.
     Devices may send X-Source (e.g. a device name or WhatsApp number) to be shown as the
     record's source; otherwise the caller's IP address is stored.
-    check_location=true (WhatsApp): people whose site has an area must send lat/lon inside it.
+    check_location: accepted for older clients, no longer checked (sites were removed).
     A video needs liveness_turns and must pass the head-turn check.
-    enforce_proof=true (WhatsApp): people whose site needs a video are refused from a photo.
+    enforce_proof=true (WhatsApp): a photo is refused when the company rule asks for a video.
     checkin_only=true: a repeat scan is never a check-out (photos posted in a WhatsApp group).
     taken_at (devices; unix seconds, at most 24 h ago): when the photo was taken.
     group_name (WhatsApp group photos): the photo is also logged for the WhatsApp group page."""
@@ -341,7 +325,8 @@ async def attendance_mark(request: Request, file: UploadFile = File(...), db: Se
             or (request.client.host if request.client else "") or "device"
     result["liveness"] = live
     out = attach_attendance(result, db, source, check_location=check_location, lat=lat, lon=lon,
-                            liveness="passed" if live else "not_checked", enforce_proof=enforce_proof,
+                            liveness=("no_turn" if live.get("no_turn") else "passed") if live else "not_checked",
+                            enforce_proof=enforce_proof,
                             proof=(data, live is not None), when=when, checkin_only=checkin_only)
     if group_name is not None and caller == "device" and live is None:
         log_group_photo(db, out, data, group_name, when or datetime.now())
@@ -359,7 +344,7 @@ def log_group_photo(db: Session, out: dict, data: bytes, group_name: str, when: 
     ppe = {}
     for p in out["people"]:
         person = db.get(Person, p["person_id"]) if p.get("person_id") is not None else None
-        if person is not None and p.get("ppe") is not None:   # only the items the person's site requires
+        if person is not None and p.get("ppe") is not None:   # only the required items
             ppe[person.id] = rules.required_ppe(p["ppe"], rules.for_person(db, person, base)["ppe_required"])
     people = [{"person_id": e["person_id"], "name": e["name"], "action": e["action"], "check_in": e["check_in"],
                "ppe": ppe.get(e["person_id"])} for e in out["attendance"]]
@@ -372,7 +357,7 @@ def log_group_photo(db: Session, out: dict, data: bytes, group_name: str, when: 
 @app.get("/api/group/day")
 def group_day(day: date | None = None, db: Session = Depends(get_db), _=Depends(current_hr)):
     """The WhatsApp group page: photos posted in the watched group(s) on a day, who is present
-    from them, and who was not seen (and who is on leave)."""
+    from them, and who was not seen."""
     day = day or date.today()
     photos = db.query(GroupPhoto).filter(GroupPhoto.day == day).order_by(GroupPhoto.taken_at).all()
     present: dict[int, dict] = {}
@@ -382,12 +367,8 @@ def group_day(day: date | None = None, db: Session = Depends(get_db), _=Depends(
                                                        "first_seen": ph.taken_at.isoformat(timespec="seconds"),
                                                        "photos": 0, "ppe": p.get("ppe")})
             seen["photos"] += 1
-    on_leave = {lv.person_id: lv.kind for lv in db.query(Leave).filter(
-        Leave.start <= day, Leave.end >= day, Leave.status == "approved")}
-    people = db.query(Person.id, Person.name, Person.employee_code, Person.site_id).order_by(Person.name).all()
-    sites = {s.id: s.name for s in db.query(Site)}
-    not_seen = [{"person_id": i, "name": n, "employee_code": c, "site": sites.get(s), "leave": on_leave.get(i)}
-                for i, n, c, s in people if i not in present]
+    people = db.query(Person.id, Person.name, Person.employee_code).order_by(Person.name).all()
+    not_seen = [{"person_id": i, "name": n, "employee_code": c} for i, n, c in people if i not in present]
     return {
         "day": day.isoformat(),
         "groups": botapi.settings(db)["groups"],
@@ -415,18 +396,19 @@ async def attendance_verify(file: UploadFile = File(...), db: Session = Depends(
                             caller: str = Depends(hr_or_device), lat: float | None = Form(None),
                             lon: float | None = Form(None), check_location: bool = Form(False),
                             liveness_turns: int | None = Form(None)):
-    """Same checks as /api/attendance/mark but records nothing. Lets integrations
-    (e.g. the WhatsApp bot) check who is in the image before calling mark.
+    """Who is in the image, recording nothing. Lets integrations (e.g. the WhatsApp bot) check
+    the sender before calling mark. Faces only (no PPE check, which mark does), so it is fast.
     Adds "liveness" (video only), "group_photos", and per recognised face "location" and "rules"."""
     img, live, _ = await _read_scan(file, liveness_turns)
-    result = await run_in_threadpool(analyze, img, db)
+    result = await run_in_threadpool(identify, img, db)
     result["liveness"] = live
     base = rules.defaults(db)
     result["group_photos"] = bool(base["group_photos"])
     for f in result["faces"]:
         if f["person_id"] is not None:
             person = db.get(Person, f["person_id"])
-            f["location"] = geo.check(db, person, lat, lon, required=check_location) if person else None
+            f["location"] = {"ok": True, "reason": None, "site_id": None, "site": None, "distance_m": None} \
+                if person else None
             f["rules"] = rules.for_person(db, person, base) if person else None
     return result
 
@@ -516,40 +498,40 @@ def _download(data: bytes, media: str, name: str):
 
 
 @app.get("/api/attendance/report")
-def attendance_report(start: date, end: date, person_ids: str | None = Query(None), site_id: int | None = None,
+def attendance_report(start: date, end: date, person_ids: str | None = Query(None),
                       db: Session = Depends(get_db), _=Depends(current_hr)):
-    """Attendance, hours, late and overtime for one or many people over any date range."""
-    return build_report(db, start, end, _parse_ids(person_ids), site_id)
+    """Attendance and hours worked for one or many people over any date range."""
+    return build_report(db, start, end, _parse_ids(person_ids))
 
 
 @app.get("/api/attendance/export.csv")
-def attendance_csv(start: date, end: date, person_ids: str | None = Query(None), site_id: int | None = None,
+def attendance_csv(start: date, end: date, person_ids: str | None = Query(None),
                    db: Session = Depends(get_db), _=Depends(current_hr)):
-    rep = build_report(db, start, end, _parse_ids(person_ids), site_id)
+    rep = build_report(db, start, end, _parse_ids(person_ids))
     buf = io.StringIO()
     csv.writer(buf).writerows(daily_rows(rep))
     return _download(buf.getvalue().encode("utf-8-sig"), "text/csv", f"attendance_{start}_{end}.csv")
 
 
 @app.get("/api/attendance/export.xlsx")
-def attendance_xlsx(start: date, end: date, person_ids: str | None = Query(None), site_id: int | None = None,
+def attendance_xlsx(start: date, end: date, person_ids: str | None = Query(None),
                     db: Session = Depends(get_db), _=Depends(current_hr)):
     """Payroll workbook: summary per employee, daily log, and PPE misses."""
-    rep = build_report(db, start, end, _parse_ids(person_ids), site_id)
-    data = payroll_xlsx(rep, ppe_report(db, start, end, site_id))
+    rep = build_report(db, start, end, _parse_ids(person_ids))
+    data = payroll_xlsx(rep, ppe_report(db, start, end))
     return _download(data, XLSX, f"payroll_{start}_{end}.xlsx")
 
 
 @app.get("/api/reports/ppe")
-def ppe_summary(start: date, end: date, site_id: int | None = None, db: Session = Depends(get_db),
+def ppe_summary(start: date, end: date, db: Session = Depends(get_db),
                 _=Depends(current_hr)):
-    return ppe_report(db, start, end, site_id)
+    return ppe_report(db, start, end)
 
 
 @app.get("/api/reports/ppe.xlsx")
-def ppe_download(start: date, end: date, site_id: int | None = None, db: Session = Depends(get_db),
+def ppe_download(start: date, end: date, db: Session = Depends(get_db),
                  _=Depends(current_hr)):
-    return _download(ppe_xlsx(ppe_report(db, start, end, site_id)), XLSX, f"ppe_{start}_{end}.xlsx")
+    return _download(ppe_xlsx(ppe_report(db, start, end)), XLSX, f"ppe_{start}_{end}.xlsx")
 
 
 # ---------------------------------------------------------------- built portal (frontend/dist)

@@ -9,7 +9,7 @@ const PPE = [
   { key: 'blue_shirt', label: 'Blue shirt', at: 50 },
   { key: 'safety_shoes', label: 'Safety shoes', at: 94 },
 ]
-// Items the person's site does not require are shown greyed ("optional") and do not affect "PPE complete".
+// Items the company rules do not require are shown greyed ("optional") and do not affect "PPE complete".
 const optional = (p, key) => Array.isArray(p.ppe_required) && !p.ppe_required.includes(key)
 const STAGES = ['Detecting faces…', 'Matching faces with registered people…', 'Scanning PPE: helmet, jacket, shirt, shoes…', 'Finalising…']
 

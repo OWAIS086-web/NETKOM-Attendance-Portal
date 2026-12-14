@@ -53,6 +53,11 @@ SAME_PERSON = 0.40            # SFace cosine between near-frontal frames
 # picture keeps rotating.
 ROLL_WINDOW_S = 0.5
 EXACT_TURNS = os.getenv("LIVENESS_EXACT_TURNS", "false").lower() in ("1", "true", "yes")
+# Without a head turn the photo check has nothing to measure. By default such a video is still
+# accepted (one face, same person, not a rotating picture) and marked "no_turn" so HR can look
+# at the saved video; if the head moved a fair amount the photo check still runs.
+# LIVENESS_REQUIRE_TURN=true refuses videos without a turn instead.
+REQUIRE_TURN = os.getenv("LIVENESS_REQUIRE_TURN", "false").lower() in ("1", "true", "yes")
 MAX_ROLL_SPEED = float(os.getenv("LIVENESS_MAX_ROLL_SPEED", "90"))   # degrees per second
 MAX_ROLL_RANGE = float(os.getenv("LIVENESS_MAX_ROLL_RANGE", "40"))   # degrees
 # Off by default (the videos show employees' faces). Set e.g. LIVENESS_KEEP_FAILED=data/liveness_failed
@@ -351,7 +356,12 @@ def analyse_frames(frames, turns_expected: int, faces, fps: float = TRACK_FPS) -
         if float(np.dot(ref_vec, v) / (np.linalg.norm(ref_vec) * np.linalg.norm(v) + 1e-9)) < SAME_PERSON:
             return _fail("different_person", **info)
     if seen == 0:
-        return _fail("no_head_turn", **info)
+        if REQUIRE_TURN:
+            return _fail("no_head_turn", **info)
+        if info["yaw_range"] < YAW_TURN:   # too little movement to measure depth: accept, flagged
+            return {"passed": True, "reason": None, "message": "Face seen (no head turn)", "frame": None,
+                    "ref": ref_i, "rotation": best_rot, "no_turn": True, **info}
+        # moved somewhat without a full turn: the depth check below decides (leniently)
 
     # Depth from the pixels: does the texture around the nose move off the face plane, in step
     # with the landmark measure? (~0 and unrelated for anything flat.)
@@ -361,13 +371,20 @@ def analyse_frames(frames, turns_expected: int, faces, fps: float = TRACK_FPS) -
         a = landmarks(f)[1] - landmarks(f)[0]
         axes[i] = a / max(1e-6, float(np.linalg.norm(a)))
     tp = texture_parallax(grays, ref_i, ref_f, [i for i, _, _ in series], axes)
+    no_turn = {"passed": True, "reason": None, "message": "Face seen (no head turn)", "frame": None,
+               "ref": ref_i, "rotation": best_rot, "no_turn": True}
     if not tp or len(tp) < 5:
-        return _fail("low_detail", **info)
+        return {**no_turn, **info} if seen == 0 else _fail("low_detail", **info)
     lm = np.array([v for i, _, v in series if i in tp])
     tx = np.array([tp[i] for i, _, _ in series if i in tp])
     corr = float(np.corrcoef(lm, tx)[0, 1]) if lm.std() > 1e-6 and tx.std() > 1e-6 else 0.0
     info["depth"] = round(float(np.percentile(np.abs(tx), 90)), 3)
     info["depth_agreement"] = round(corr, 2)
+    if seen == 0:
+        # Small movement only: the depth reading is weak, so refuse only a clearly flat picture.
+        if info["depth"] < DEPTH_MIN * 0.5 and corr < 0.9:
+            return _fail("flat_image", **info)
+        return {**no_turn, **info}
     if info["depth"] < DEPTH_MIN or corr < DEPTH_AGREEMENT:
         return _fail("flat_image", **info)
     # By default any real head turn is enough (people rarely count turns exactly); the live-face
@@ -375,7 +392,7 @@ def analyse_frames(frames, turns_expected: int, faces, fps: float = TRACK_FPS) -
     if EXACT_TURNS and seen != turns_expected:
         return _fail("wrong_turns", **info)
     return {"passed": True, "reason": None, "message": "Live person", "frame": None, "ref": ref_i,
-            "rotation": best_rot, **info}
+            "rotation": best_rot, "no_turn": False, **info}
 
 
 def check_video(data: bytes, turns_expected: int) -> dict:

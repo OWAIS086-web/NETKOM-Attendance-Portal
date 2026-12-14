@@ -9,22 +9,6 @@ from tests.test_site_rules import make_text
 TODAY = date(2026, 12, 12)
 
 
-# ------------------------------------------------------------------ parsing
-def test_parse_leave_formats():
-    p = commands.parse_leave("leave 15/12 sick fever", TODAY)
-    assert (p["start"], p["end"], p["kind"], p["note"]) == (date(2026, 12, 15), date(2026, 12, 15), "sick", "fever")
-    p = commands.parse_leave("Leave 20-12 to 24-12 annual family visit", TODAY)
-    assert (p["start"], p["end"], p["kind"], p["note"]) == (date(2026, 12, 20), date(2026, 12, 24), "annual", "family visit")
-    p = commands.parse_leave("leave tomorrow emergency", TODAY)
-    assert (p["start"], p["kind"]) == (date(2026, 12, 13), "other")
-    p = commands.parse_leave("leave 3 jan till 5 jan", TODAY)            # next year, not last January
-    assert (p["start"], p["end"]) == (date(2027, 1, 3), date(2027, 1, 5))
-    assert commands.parse_leave("leave 2026-12-30", TODAY)["start"] == date(2026, 12, 30)
-    assert isinstance(commands.parse_leave("leave please", TODAY), str)
-    assert isinstance(commands.parse_leave("leave 31/02", TODAY), str)
-    assert isinstance(commands.parse_leave("leave 20/12 to 18/12", TODAY), str)
-
-
 def test_parse_remind():
     assert commands.parse_remind("remind") is None
     assert commands.parse_remind("remind off") == {"check_in": "off", "check_out": "off"}
@@ -35,16 +19,6 @@ def test_parse_remind():
     assert commands.parse_remind("remind out 17:45") == {"check_in": None, "check_out": "17:45"}
     assert commands.parse_remind("remind in off") == {"check_in": "off", "check_out": None}
     assert isinstance(commands.parse_remind("remind tomorrow"), str)
-
-
-# ------------------------------------------------------------------ chat
-def test_leave_request_from_chat(handler, backend):
-    assert handler.handle_text(make_text(handler, "leave 15/12 to 16/12 sick")) == "leave_requested"
-    req = backend.leaves[-1]
-    assert req["person_id"] == 7 and req["kind"] == "sick" and req["start"].endswith("-12-15")
-    assert "Leave request sent to HR" in handler.replies[-1] and "2 days" in handler.replies[-1]
-    assert handler.handle_text(make_text(handler, "leave")) == "leave_help"
-    assert "leave 15/12 sick" in handler.replies[-1]
 
 
 def test_remind_keeps_the_other_time(handler, backend):
@@ -173,3 +147,121 @@ def test_session_anchor_uses_newest_row(tmp_path):
     assert (msg_id, from_me) == ("NEW", True)
     assert wa_adapter.session_anchor(db, "none@g.us") is None
     assert wa_adapter.session_anchor(tmp_path / "missing.db", "g@g.us") is None
+
+
+# ------------------------------------------------------------------ free-form chat
+def test_free_form_leave_with_dates_goes_to_hr(handler, backend):
+    assert handler.handle_text(make_text(handler, "I am sick today, fever")) == "leave_requested"
+    assert backend.leaves[0]["kind"] == "sick" and backend.leaves[0]["start"] == backend.leaves[0]["end"]
+    assert "sent to HR" in handler.replies[-1]
+
+
+def test_on_leave_without_dates_asks_explains_absent_and_follows_up(handler, backend, monkeypatch):
+    assert handler.handle_text(make_text(handler, "I will not come")) == "leave_asked"
+    assert "absent" in handler.replies[-1]
+    sent = []
+    handler._now = lambda: time.time() + 3 * 3600            # later, still no request
+    monkeypatch.setattr("bot.handler.FOLLOW_HOURS", (0, 24))
+    assert handler.leave_followups(lambda p, t: sent.append(t)) == 1
+    assert "absent" in sent[0]
+    assert handler.leave_followups(lambda p, t: sent.append(t)) == 0  # not again so soon
+    assert handler.handle_text(make_text(handler, "tomorrow for 2 days")) == "leave_requested"
+    assert backend.leaves[-1]["start"] != backend.leaves[-1]["end"]
+    handler._now = lambda: time.time() + 9 * 3600
+    assert handler.leave_followups(lambda p, t: sent.append(t)) == 0  # sent: no more follow-ups
+
+
+def test_leave_can_be_cancelled(handler, backend):
+    handler.handle_text(make_text(handler, "chutti chahiye"))
+    assert handler.handle_text(make_text(handler, "no, cancel")) == "leave_cancelled"
+    assert backend.leaves == []
+
+
+def test_problem_option_asks_then_answers_each_problem(handler, backend):
+    assert handler.handle_text(make_text(handler, "I have a problem in attendance")) == "problem_asked"
+    assert handler.handle_text(make_text(handler, "2")) == "problem_asked"            # asked again, not sent to HR
+    assert handler.handle_text(make_text(handler, "no internet")) == "problem_internet"
+    assert "Airplane mode" in handler.replies[-1] and "check in here on WhatsApp" in handler.replies[-1]
+    assert handler.handle_text(make_text(handler, "camera not working")) == "problem_face"
+    assert handler.handle_text(make_text(handler, "location nahi aa rahi app me")) == "problem_location"
+    assert handler.handle_text(make_text(handler, "battery dead")) == "problem_phone"
+    assert backend.helps == []                                    # all answered by the bot
+
+
+def test_problems_the_bot_cannot_fix_go_to_hr(handler, backend):
+    assert handler.handle_text(make_text(handler, "my check-in shows absent but I came")) == "problem_forwarded"
+    assert backend.helps[-1]["kind"] == "problem" and "HR" in handler.replies[-1]
+    handler.handle_text(make_text(handler, "2"))
+    assert handler.handle_text(make_text(handler, "my supervisor changed my duty site yesterday")) == "problem_forwarded"
+    assert "supervisor" in backend.helps[-1]["note"]
+
+
+def test_screenshot_sample_replies(handler, backend):
+    """The sample replies to "your check-in is missing, please check in on ConnectsPlus"."""
+    assert handler.handle_text(make_text(handler, "I see the reminder and check in on the app")) == "app_checked_in"
+    assert backend.helps[-1]["kind"] == "app_checkin" and "not remind you again" in handler.replies[-1]
+    assert handler.handle_text(make_text(handler, "The app keeps crashing on my phone")) == "problem_crash"
+    assert handler.handle_text(make_text(handler, "I can't remember my login details")) == "login_requested"
+    assert handler.handle_text(make_text(handler, "I'm new. How do I mark attendance?")) == "tutorial"
+    assert "First choice" in handler.replies[-1] and "ConnectsPlus" in handler.replies[-1]   # no picture support
+    assert handler.handle_text(make_text(handler, "I'm on leave today")) == "leave_requested"
+    assert handler.handle_text(make_text(handler, "I can't check in on the app")) == "problem_asked"
+
+
+def test_forgot_login_goes_to_hr_manager_once(handler, backend):
+    assert handler.handle_text(make_text(handler, "I forgot my password")) == "login_requested"
+    assert "HR Manager" in handler.replies[-1] and backend.helps[0]["kind"] == "login"
+    assert handler.handle_text(make_text(handler, "password bhool gaya")) == "login_pending"
+
+
+def test_help_gets_the_tutorial(handler):
+    assert handler.handle_text(make_text(handler, "how does this work?")) == "tutorial"
+    assert "How to mark attendance" in handler.replies[-1]
+
+
+def test_unclear_asks_one_question_then_number_answers(handler, backend):
+    assert handler.handle_text(make_text(handler, "hmm")) == "clarify"
+    assert handler.handle_text(make_text(handler, "2")) == "problem_asked"
+
+
+def test_still_not_working_after_tips_goes_to_hr(handler, backend):
+    handler.handle_text(make_text(handler, "2"))
+    assert handler.handle_text(make_text(handler, "Location / GPS not working")) == "problem_location"
+    assert handler.handle_text(make_text(handler, "I try everything but not work")) == "problem_forwarded"
+    assert "location" in backend.helps[-1]["note"] and "HR" in handler.replies[-1]
+    assert handler.handle_text(make_text(handler, "app keeps crashing")) == "problem_crash"
+    assert handler.handle_text(make_text(handler, "ho gaya, thanks")) == "problem_fixed"
+    assert len(backend.helps) == 1
+    handler.handle_text(make_text(handler, "no internet"))
+    assert handler.handle_text(make_text(handler, "2")) == "problem_asked"         # a fresh menu choice, not "still"
+
+
+def test_already_marked_shows_only_the_time(handler, backend):
+    backend.newly = False
+    from tests.conftest import JPEG
+    handler.handle(make_msg(handler, JPEG))
+    assert "already marked present today at 08:30." in handler.replies[-1]
+
+
+def test_thank_you_spellings(handler):
+    for t in ("Thankyou", "thank you", "Thanku", "thnx", "JazakAllah"):
+        assert handler.handle_text(make_text(handler, t)) == "thanks"
+
+
+def test_new_employee_gets_the_picture_guide(handler, tmp_path, monkeypatch):
+    from bot import guide
+    for i in range(5):
+        (tmp_path / f"step {i}.jpeg").write_bytes(JPEG)
+    monkeypatch.setattr(guide, "GUIDE_DIR", tmp_path)
+    pics = []
+    m = make_text(handler, "I am new in company, how do I mark attendance?")
+    m.send_image = lambda data, caption: pics.append(caption)
+    assert handler.handle_text(m) == "guide_sent"
+    assert len(pics) == 5 and pics[0].startswith("*Step 1 of 5:*") and "CHECK IN" in pics[4]
+    assert "check out" in handler.replies[-1]
+    m = make_text(handler, "6")                                   # menu 6: the guide again, every time
+    m.send_image = lambda data, caption: pics.append(caption)
+    assert handler.handle_text(m) == "guide_sent" and len(pics) == 10
+    m = make_text(handler, "5")                                   # menu 5: help text, no pictures
+    m.send_image = lambda data, caption: pics.append(caption)
+    assert handler.handle_text(m) == "tutorial" and len(pics) == 10 and "*6*" in handler.replies[-1]

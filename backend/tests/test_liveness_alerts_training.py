@@ -76,3 +76,26 @@ def test_roll_jitter_passes_but_a_spun_picture_does_not():
     assert liveness.roll_motion(spun, t)[0] > liveness.MAX_ROLL_SPEED
     rocked = 30 * np.cos(t * 3)                                  # a picture rocked +-30 degrees
     assert liveness.roll_motion(rocked, t)[1] > liveness.MAX_ROLL_RANGE
+
+
+class _StillFaces:
+    """A face that stays put (landmarks jitter by a pixel), always the same person."""
+    def __init__(self):
+        self.rng = np.random.default_rng(0)
+
+    def detect(self, img):
+        j = self.rng.normal(0, 0.5, 10)
+        lm = np.array([140, 150, 180, 150, 160, 175, 145, 195, 175, 195], float) + j
+        return [np.array([120, 110, 80, 100, *lm, 0.9], np.float32)]
+
+    def embed(self, img, face):
+        return np.ones(8, np.float32)
+
+
+def test_video_without_a_head_turn_is_accepted_and_marked(monkeypatch):
+    frames = [np.full((320, 320, 3), 128, np.uint8) for _ in range(32)]
+    res = liveness.analyse_frames(frames, 2, _StillFaces())
+    assert res["passed"] and res["no_turn"] and res["turns_seen"] == 0
+    monkeypatch.setattr(liveness, "REQUIRE_TURN", True)
+    res = liveness.analyse_frames(frames, 2, _StillFaces())
+    assert not res["passed"] and res["reason"] == "no_head_turn"

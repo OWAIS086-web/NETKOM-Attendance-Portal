@@ -1,24 +1,25 @@
 """WhatsApp-independent message handling. The adapter feeds Incoming* objects in.
 
-What an employee must send comes from their site in the portal (Sites & settings):
+What an employee must send comes from the company rules in the portal (Settings > General):
 
-* "video" sites (e.g. the office): a photo is answered with a short video request with a
-  random number of head turns (2, 3 or 4); the backend checks liveness, face and location.
-* "photo" sites (field crews in PPE): a photo is enough. With group photos allowed, one photo
-  of the crew (e.g. taken by the supervisor) checks in everyone recognised in it, and the
-  reply lists each person; people in it whose site needs a video are refused.
+* "video": a photo is answered with a short video request with a random number of head turns
+  (2, 3 or 4); the backend checks liveness and the face.
+* "photo": a photo is enough. With group photos allowed, one photo of the crew (e.g. taken by
+  the supervisor) checks in everyone recognised in it, and the reply lists each person.
 
-The first scan of the day is the check-in, a later one the check-out. If the site needs a
-location and none was shared, the bot keeps the photo/video for a few minutes and asks for it.
+The first scan of the day is the check-in, a later one the check-out.
 
-Also in the chat: "leave 15/12 sick" asks HR for leave (pending until approved), "remind 07:30
-17:00" sets the person's own reminder times (see bot/commands.py).
+Text messages are understood in free form (bot/intents.py, English and Roman Urdu): on leave
+(the bot asks for the dates, sends the request to HR and follows up until it is sent), a
+problem with the app or phone (WhatsApp attendance guidance), a forgotten login (sent to the
+HR Manager for approval), help (the tutorial), "remind 07:30" (own reminder time). When a
+message is unclear the bot asks one short follow-up question.
 
-Photos posted in the watched WhatsApp group(s) (Sites & settings > WhatsApp bot, e.g. the daily
+Photos posted in the watched WhatsApp group(s) (WhatsApp page in the portal, e.g. the daily
 HSE photo) check in everyone recognised, silently: nothing is sent to the group.
 
-WhatsApp safety: apart from check-in/out reminders and leave decisions (sent at most once a day
-each, only to employees who wrote to the bot recently, spaced out), the bot only answers
+WhatsApp safety: apart from reminders, HR's answers and leave follow-ups (each sent once,
+only to employees who wrote to the bot recently, spaced out), the bot only answers
 messages; it stays silent to unknown numbers by default and limits replies per minute.
 """
 from __future__ import annotations
@@ -26,7 +27,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import random
-import re
 import secrets
 import threading
 import time
@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Callable
 
-from . import commands
+from . import commands, guide, intents, problems
 
 from .api_client import ApiAuthError, ApiError, AttendanceApi, ImageRejected
 from .config import Config
@@ -79,6 +79,7 @@ class IncomingText:
     reply: Callable[[str], None]
     read: Callable[[], None] = _noop
     typing: Callable[[bool], None] = _noop
+    send_image: Callable[[bytes, str], None] | None = None   # (image, caption) to this chat
 
 
 @dataclass
@@ -96,9 +97,11 @@ class IncomingLocation:
     read: Callable[[], None] = _noop
 
 
-GREETINGS = {"hi", "hello", "hey", "salam", "assalamualaikum", "assalamoalaikum", "aoa", "start", "menu", "help", "?"}
-ATTENDANCE_WORDS = {"attendance", "mark", "checkin", "check-in", "present", "1", "in", "out", "checkout",
-                    "check-out", "video"}
+TIPS_FOLLOW_S = 2 * 3600           # "still not working" counts as a reply to fix steps this long
+CONVO_MAX_AGE_S = 24 * 3600        # how long the bot remembers what it asked in a chat
+LEAVE_FOLLOW_EVERY_S = 2 * 3600    # follow up on a leave request that was not sent yet ...
+LEAVE_MAX_FOLLOWUPS = 3            # ... at most this many times,
+FOLLOW_HOURS = (8, 20)             # and only between these hours (local time)
 MAX_TEXT_REPLIES_PER_HOUR = 20
 RULES_TTL_S = 120
 SETTINGS_TTL_S = 120
@@ -134,7 +137,7 @@ _LIVENESS_REPLIES = {
 
 @dataclass
 class _Pending:
-    """A video kept while the employee shares their location."""
+    """A photo/video on its way to the backend."""
     data: bytes
     kind: str
     turns: int | None
@@ -152,7 +155,6 @@ class AttendanceHandler:
         self._text_log: dict[str, list[float]] = {}
         self._sent: list[float] = []
         self._send_lock = threading.Lock()
-        self._pending: dict[str, _Pending] = {}
         self._rules: dict[int, tuple[float, dict]] = {}
         self._settings: tuple[float, dict] | None = None
         self.sync_request: str | None = None      # set from the outbox when HR pressed "Sync today"
@@ -215,11 +217,9 @@ class AttendanceHandler:
         """Pick a random number of head turns, remember it, and return the instructions."""
         turns = self._choose_turns()
         self.state.set_challenge(phone, turns)
-        loc = "" if self.state.location(phone, self.cfg.location_max_age_s) else \
-            "\n\n📍 At a work site? Share your *current location* first (📎 ➜ Location ➜ Send your current location)."
         return ("🎥 Please send a short *video selfie* (3–10 seconds):\n\n"
                 f"1️⃣ Look at the camera\n2️⃣ Turn your head *{TURN_PATTERNS[turns]}*, about half-way each time\n"
-                "3️⃣ Only you in the video, good light" + loc)
+                "3️⃣ Only you in the video, good light")
 
     def _photo_instructions(self, rules: dict | None = None) -> str:
         rules = rules or {}
@@ -227,10 +227,8 @@ class AttendanceHandler:
                else "• Only you in the photo\n")
         ppe = ", ".join(PPE_NAMES.get(k, k) for k in rules.get("ppe_required") or [])
         wear = f"• Full body, wearing your {ppe}\n" if ppe else "• Face fully visible, good light\n"
-        loc = "" if not rules.get("needs_location") else \
-            "\n📍 Share your *current location* first (📎 ➜ Location ➜ Send your current location)."
         what = "photo (alone or the crew)" if rules.get("group_photos") else "selfie"
-        return f"📸 Please send a clear *{what}* now.\n\n" + who + wear + "• Take it now (no forwarded photos)" + loc
+        return f"📸 Please send a clear *{what}* now.\n\n" + who + wear + "• Take it now (no forwarded photos)"
 
     def _how(self, phone: str, rules: dict) -> str:
         return self._new_challenge(phone) if rules.get("proof") == "video" else self._photo_instructions(rules)
@@ -257,47 +255,337 @@ class AttendanceHandler:
         if not self._text_allowed(phone):
             return "rate_limited"
         self._safe(msg.read)
-        word = re.sub(r"[^\w?\- ]", "", msg.text.strip().lower())
-        first = employee.name or "there"
-        head = word.split()[0] if word.split() else ""
-        if head in ("leave", "chutti", "chhutti"):
-            return self._leave(msg, employee)
-        if head in ("remind", "reminder", "reminders"):
-            return self._remind(msg, employee)
-        if word in ATTENDANCE_WORDS:
-            self._say(msg, self._how(phone, self.rules_for(employee)))
-            return "prompted"
-        if word in GREETINGS:
-            self._say(msg, f"👋 Hello *{first}*! Welcome to NETKOM Attendance.\n"
-                           "The first one each day checks you in, a later one checks you out.\n\n"
-                           + self._how(phone, self.rules_for(employee))
-                           + "\n\n📝 *leave 15/12 sick* asks HR for leave. ⏰ *remind* shows your reminder times.")
-            return "greeted"
-        self._say(msg, f"Hi {first}, I only understand photos, videos, locations and a few words.\n"
-                       "Type *attendance* for the instructions, *leave* to ask for leave, *remind* for reminders.")
-        return "hint"
+        return self._converse(msg, phone, employee)
 
-    def _leave(self, msg: IncomingText, employee) -> str:
-        parsed = commands.parse_leave(msg.text, date.today())
-        if isinstance(parsed, str):
-            self._say(msg, parsed if len(msg.text.split()) > 1 else commands.LEAVE_HELP)
-            return "leave_help"
+    # Free-form chat: understood with bot/intents.py; no keywords or menus are required.
+    def _converse(self, msg: IncomingText, phone: str, employee) -> str:
+        text = msg.text.strip()
+        first = (employee.name or "there").split()[0]
+        head = intents.normalise(text).split()[:1]
+        if head and head[0] in ("remind", "reminder", "reminders"):
+            return self._remind(msg, employee)
+        intent = intents.classify(text)
+        convo = self.state.convo(phone, CONVO_MAX_AGE_S)
+        topic = convo["topic"] if convo else None
+
+        if topic == "leave":   # waiting for the dates of a leave request
+            if intent == intents.NO:
+                self.state.clear_convo(phone)
+                self._say(msg, "👍 OK, no leave request. Please remember to check in: "
+                               + self._how_short(self.rules_for(employee)))
+                return "leave_cancelled"
+            parsed = commands.parse_leave(text, date.today())
+            if isinstance(parsed, dict):
+                return self._send_leave(msg, phone, employee, parsed)
+            if intent in (None, intents.LEAVE, intents.THANKS, intents.GREETING):
+                self._say(msg, "📝 I still need the date(s) of your leave.\n\n" + commands.LEAVE_HELP)
+                return "leave_ask_dates"
+            # something else entirely: answer that, and keep waiting for the leave dates
+        if topic and topic.startswith("tips:"):   # the bot gave fix steps for a problem
+            recent = self._now() - convo["ts"] < TIPS_FOLLOW_S
+            if not recent or intents.normalise(text) in intents.CHOICES:
+                self.state.clear_convo(phone); topic = None
+            elif intents.fixed(text):
+                return self._after_tips(msg, phone, employee, topic[5:], text)
+            elif intent == intents.THANKS:
+                self.state.clear_convo(phone)
+                self._say(msg, f"👍 You're welcome, {first}! Tell me if it still does not work.")
+                return "thanks"
+            elif intent in (None, intents.APP_PROBLEM, intents.NO) and problems.match(text) in (None, topic[5:]):
+                return self._after_tips(msg, phone, employee, topic[5:], text)   # "still not working"
+            else:
+                self.state.clear_convo(phone); topic = None
+        if topic == "problem" and intent not in (intents.LEAVE, intents.FORGOT_LOGIN, intents.APP_CHECKED_IN,
+                                                 intents.NO, intents.THANKS, intents.GREETING):
+            if problems.match(text) is None and not self._described(text):   # "2", "problem", "?"
+                self._say(msg, self._ask_problem(first))
+                return "problem_asked"
+            self.state.clear_convo(phone)
+            return self._solve(msg, phone, employee, text, forward_unknown=True)
+        if topic == "problem" and intent == intents.NO:
+            self.state.clear_convo(phone)
+            self._say(msg, "👍 OK. Message me any time if you need help.")
+            return "ok"
+        if intent in (None, intents.ATTENDANCE, intents.APP_PROBLEM, intents.NO) and problems.match(text):
+            return self._solve(msg, phone, employee, text, forward_unknown=False)
+        if intent is None:
+            if topic == "clarify":   # already asked once: do not loop
+                self.state.clear_convo(phone)
+                self._say(msg, f"Sorry {first}, I still could not understand. To mark attendance just send your "
+                               f"{self._what(employee)}. For anything else please contact HR.")
+                return "unclear"
+            self.state.set_convo(phone, "clarify")
+            self._say(msg, intents.CLARIFY)
+            return "clarify"
+        if topic == "clarify":
+            self.state.clear_convo(phone)
+        rules = self.rules_for(employee)
+        if intent == intents.LEAVE:
+            parsed = commands.parse_leave(text, date.today())
+            if isinstance(parsed, dict):
+                return self._send_leave(msg, phone, employee, parsed)
+            self.state.set_convo(phone, "leave")
+            self._say(msg, f"📝 {first}, please *apply for leave* so the day is not counted as *absent*: "
+                           "without a leave request, a day without a check-in counts as absent.\n\n"
+                           + commands.LEAVE_HELP)
+            return "leave_asked"
+        if intent == intents.APP_PROBLEM:
+            if self._described(text):     # described, but not a problem the bot knows
+                return self._solve(msg, phone, employee, text, forward_unknown=True)
+            self.state.set_convo(phone, "problem")
+            self._say(msg, self._ask_problem(first))
+            return "problem_asked"
+        if intent == intents.APP_CHECKED_IN:
+            return self._app_checked_in(msg, employee)
+        if intent == intents.FORGOT_LOGIN:
+            return self._forgot_login(msg, employee)
+        if intent == intents.TUTORIAL:
+            self._say(msg, self._tutorial(rules))
+            return "tutorial"
+        if intent == intents.GUIDE:
+            return self._send_guide(msg, phone, rules)
+        if intent == intents.REMIND:
+            return self._remind(msg, employee)
+        if intent == intents.THANKS:
+            self._say(msg, f"👍 You're welcome, {first}! Anything else I can help with?")
+            return "thanks"
+        if intent == intents.NO:
+            self._say(msg, "👍 OK. Message me any time if you need something.")
+            return "ok"
+        if intent == intents.HOW_ARE_YOU:
+            self._say(msg, f"😊 I'm doing well, thank you for asking, {first}! How can I help you today?\n\n"
+                           + intents.MENU)
+            return "small_talk"
+        if intent == intents.FEELING:
+            self._say(msg, f"😊 Good to hear, {first}! What would you like to do?\n\n" + intents.MENU)
+            return "small_talk"
+        if intent == intents.GREETING:
+            salam = any(w in intents.normalise(text) for w in ("salam", "aoa", "assalam"))
+            hello = "Wa Alaikum Assalam" if salam else "Hello"
+            self._say(msg, f"👋 {hello} *{first}*! Welcome to NETKOM Attendance.\n"
+                           "How are you doing today? 😊\n\nHow can I help you?\n\n" + intents.MENU)
+            return "greeted"
+        self._say(msg, f"📲 Please check in on the *{self._app()}* app first.\n\n"   # attendance
+                       "Problem with the app or phone? Then check in here instead:\n\n" + self._how(phone, rules))
+        return "prompted"
+
+    _GENERIC = {"i", "i'm", "im", "am", "have", "has", "a", "an", "the", "my", "me", "is", "there", "with", "in", "on",
+                "of", "problem", "problems", "issue", "issues", "attendance", "app", "application", "phone", "mobile",
+                "can't", "cant", "cannot", "not", "unable", "to", "able", "check", "checkin", "check-in", "in", "mark",
+                "please", "help", "sir", "madam", "mujhe", "mera", "meri", "masla", "hai", "he", "me", "mein", "se",
+                "nahi", "ho", "raha", "rahi", "kar", "sakta", "sakti", "some", "facing", "got", "having", "it", "this",
+                "today", "aaj", "connectsplus", "2", "do", "does", "doing", "work", "working", "what", "why", "hi",
+                "hello", "salam", "and", "but", "so", "also", "again", "still"}
+
+    def _described(self, text: str) -> bool:
+        """Does the message say what the problem is (beyond "I have a problem with attendance")?"""
+        return len([w for w in intents.normalise(text).split() if w not in self._GENERIC]) >= 2
+
+    def _ask_problem(self, first: str) -> str:
+        return (f"🙁 Sorry to hear that, {first}. Please tell me your problem in a few words, for example:\n"
+                f"• _{self._app()} keeps crashing_\n• _no internet_\n• _location / GPS not working_\n"
+                "• _face not recognised_\n• _my phone is broken_\n• _my check-in shows absent_")
+
+    def _app(self) -> str:
+        return (self.bot_settings().get("app_name") or "ConnectsPlus").strip()
+
+    def _here(self, phone: str, rules: dict) -> str:
+        """The backup: how to check in on WhatsApp (the instructions the welcome message gives)."""
+        return ("📲 *Meanwhile, check in here on WhatsApp.*\n"
+                "The first photo/video each day checks you in, a later one checks you out.\n\n"
+                + self._how(phone, rules))
+
+    def _solve(self, msg, phone: str, employee, text: str, forward_unknown: bool) -> str:
+        """Answer a described attendance problem: tips for the app, then how to check in here.
+        A problem the bot cannot fix (or does not recognise, when forward_unknown) goes to HR."""
+        rules = self.rules_for(employee)
+        kind = problems.match(text)
+        if kind is None or kind in problems.FORWARD:
+            try:
+                self.api.request_help(employee.person_id, "problem", text[:300])
+            except ApiError:
+                self._say(msg, "⚠️ Attendance service is unavailable. Please try again shortly.\n\n"
+                          + self._here(phone, rules))
+                return "api_error"
+            log.info("attendance problem from employee %s sent to HR", employee.person_id)
+            head = (problems.tips(kind, self._app()) if kind else
+                    "📝 Thank you for explaining. I could not fix this myself, so I have sent your message to *HR*. "
+                    "I will message you when HR has looked at it.")
+            self._say(msg, head + "\n\n" + self._here(phone, rules))
+            return "problem_forwarded"
+        self.state.set_convo(phone, f"tips:{kind}")
+        self._say(msg, problems.tips(kind, self._app()) + "\n\n" + self._here(phone, rules)
+                  + "\n\n_Still not working after trying this? Just tell me and I will send it to HR._")
+        return f"problem_{kind}"
+
+    def _after_tips(self, msg, phone: str, employee, kind: str, text: str) -> str:
+        """The reply to the bot's fix steps: it works now, or it still does not (-> HR)."""
+        first = (employee.name or "there").split()[0]
+        self.state.clear_convo(phone)
+        if intents.fixed(text):
+            self._say(msg, f"🎉 Great, {first}! Glad it works now. Please check in on *{self._app()}*.")
+            return "problem_fixed"
+        label = {"crash": "app crashing", "install": "installing the app", "internet": "internet",
+                 "location": "location / GPS", "face": "face / camera", "phone": "phone"}.get(kind, kind)
+        try:
+            self.api.request_help(employee.person_id, "problem", f"[{label}, fix steps did not help] {text}"[:300])
+        except ApiError:
+            self._say(msg, "⚠️ Attendance service is unavailable. Please try again shortly.")
+            return "api_error"
+        log.info("attendance problem from employee %s sent to HR (after tips)", employee.person_id)
+        self._say(msg, f"🙏 Sorry it still does not work, {first}. I have sent your problem (*{label}*) to *HR*; "
+                       "I will message you when HR has looked at it.\n\n"
+                       "📲 Until then, please check in here on WhatsApp: just send your "
+                       f"{self._what(employee)} now.")
+        return "problem_forwarded"
+
+    def _app_checked_in(self, msg, employee) -> str:
+        app = self._app()
+        try:
+            self.api.request_help(employee.person_id, "app_checkin", (msg.text or "")[:300])
+        except ApiError:
+            self._say(msg, "⚠️ Attendance service is unavailable. Please try again shortly.")
+            return "api_error"
+        self._say(msg, f"👍 Thank you, {(employee.name or 'there').split()[0]}! I noted that you checked in on "
+                       f"*{app}* today, so I will not remind you again today.\n"
+                       f"_If it does not show in {app}, tell me and you can check in here._")
+        return "app_checked_in"
+
+    def _what(self, employee) -> str:
+        return "video selfie" if self.rules_for(employee).get("proof") == "video" else "photo"
+
+    def _how_short(self, rules: dict) -> str:
+        return ("send a short *video selfie* turning your head." if rules.get("proof") == "video"
+                else "send a clear *photo* of yourself" + (" in full PPE." if rules.get("ppe_required") else "."))
+
+    def _send_leave(self, msg, phone: str, employee, parsed: dict) -> str:
         try:
             self.api.request_leave(employee.person_id, parsed["start"].isoformat(), parsed["end"].isoformat(),
                                    parsed["kind"], parsed["note"])
         except ImageRejected as exc:
-            self._say(msg, f"⚠️ The leave request was not saved: {exc.detail}")
+            self.state.clear_convo(phone)
+            self._say(msg, f"⚠️ The leave request was not sent: {exc.detail}")
             return "leave_refused"
         except ApiError:
             self._say(msg, "⚠️ Attendance service is unavailable. Please try again shortly.")
             return "api_error"
+        self.state.clear_convo(phone)
         s, e = parsed["start"], parsed["end"]
         when = s.strftime("%a %d %b") + ("" if e == s else f" to {e.strftime('%a %d %b')}")
         days = (e - s).days + 1
         log.info("leave request from employee %s", employee.person_id)
         self._say(msg, f"📝 Leave request sent to HR: *{when}* ({days} day{'s' if days > 1 else ''}, {parsed['kind']}).\n"
-                       "I will message you when HR decides.")
+                       "I will message you when HR decides. Until it is approved, a day without check-in counts as absent.")
         return "leave_requested"
+
+    def _forgot_login(self, msg, employee) -> str:
+        try:
+            note = (msg.text or "").strip()
+            res = self.api.request_help(employee.person_id, "login",
+                                        None if note in intents.CHOICES else note[:300])
+        except ApiError:
+            self._say(msg, "⚠️ Attendance service is unavailable. Please try again shortly.")
+            return "api_error"
+        if res.get("already"):
+            self._say(msg, "🔐 Your login recovery request is already with the HR Manager. "
+                           "I will message you as soon as it is approved.")
+            return "login_pending"
+        log.info("login recovery request from employee %s", employee.person_id)
+        self._say(msg, "🔐 I sent your login recovery request to the *HR Manager* for approval.\n"
+                       "I will message you here when it is approved; then HR will give you your login details.")
+        return "login_requested"
+
+    def _guidance(self, rules: dict) -> str:   # kept for phone troubleshooting tips (not used by default)
+        if rules.get("proof") == "video":
+            how = ("• Open this chat, tap the 📷 camera and *hold* the button to record a 3–10 second video\n"
+                   "• Turn your head the way I ask, only you in the video\n")
+        else:
+            how = "• Open this chat, tap the 📷 camera and take a photo *now* (not from the gallery, not forwarded)\n"
+        return ("🛠️ Let's fix it. To mark attendance on WhatsApp:\n" + how +
+                "• Good light, face clearly visible, no mask or sunglasses\n"
+                "• Send it as a normal photo/video, *not* as a document\n\n"
+                "If it still does not work:\n"
+                "• Check your internet (mobile data or Wi-Fi) and try again\n"
+                "• Update WhatsApp, allow it to use the camera, and restart the phone\n"
+                "• Phone broken or no internet? Ask a colleague or your supervisor to take a *crew photo* "
+                "with you in it, or tell HR.")
+
+    def _send_guide(self, msg, phone: str, rules: dict) -> str:
+        """Step-by-step screenshots of checking in on the app, then the WhatsApp backup."""
+        app = self._app()
+        pics = guide.steps(app) if msg.send_image else []
+        if not pics:
+            self._say(msg, self._tutorial(rules))
+            return "tutorial"
+        self._say(msg, f"📘 *How to mark attendance on {app}* ({len(pics)} steps). Pictures are coming:")
+        for data, caption in pics:
+            try:
+                self._throttle()
+                msg.send_image(data, caption)
+            except Exception:
+                log.exception("could not send a guide picture")
+                self._say(msg, self._tutorial(rules))
+                return "tutorial"
+        self._say(msg, "🕔 At the end of the day open *Attendance* again to *check out*.\n\n"
+                       + self._backup_steps(rules)
+                       + "\n\nAny other question? Just ask me, e.g. *I am on leave*, *app not working*, "
+                         "*forgot login*.")
+        return "guide_sent"
+
+    def _backup_steps(self, rules: dict) -> str:
+        if rules.get("proof") == "video":
+            step = "2️⃣ I reply with how to turn your head. Record a short *video selfie* doing that.\n"
+        else:
+            ppe = ", ".join(PPE_NAMES.get(k, k) for k in rules.get("ppe_required") or [])
+            step = ("2️⃣ Send a clear *photo* of yourself" + (f", full body, wearing your {ppe}" if ppe else "")
+                    + (". A crew photo of the whole team also works" if rules.get("group_photos") else "") + ".\n")
+        return ("📲 *App or phone not working?* Use this WhatsApp chat instead:\n"
+                "1️⃣ Open this chat.\n" + step +
+                "3️⃣ I reply ✅ with your check-in time.\n"
+                "4️⃣ At the end of the day send again to *check out*.")
+
+    def _tutorial(self, rules: dict) -> str:
+        if rules.get("proof") == "video":
+            step = "2️⃣ I reply with how to turn your head. Record a short *video selfie* doing that.\n"
+        else:
+            ppe = ", ".join(PPE_NAMES.get(k, k) for k in rules.get("ppe_required") or [])
+            step = ("2️⃣ Send a clear *photo* of yourself" + (f", full body, wearing your {ppe}" if ppe else "")
+                    + (". A crew photo of the whole team also works" if rules.get("group_photos") else "") + ".\n")
+        return ("📘 *How to mark attendance*\n\n"
+                f"✅ *First choice:* check in on the *{self._app()}* app when you arrive, and check out there "
+                "when you leave.\n\n"
+                "📲 *App or phone not working?* Use this WhatsApp chat instead:\n"
+                "1️⃣ Open this chat.\n" + step +
+                "3️⃣ I reply ✅ with your check-in time.\n"
+                "4️⃣ At the end of the day send again to *check out*.\n\n"
+                "Also just tell me in your own words:\n"
+                "• on leave (e.g. *sick today*) ➜ I send your leave request to HR\n"
+                "• a problem with the app or phone ➜ I help you fix it\n"
+                f"• checked in on {self._app()} ➜ I stop the reminders for today\n"
+                "• forgot your login ➜ I ask the HR Manager\n"
+                f"• *6* ➜ step-by-step pictures of checking in on {self._app()}\n"
+                "• *remind 07:30* ➜ your own reminder time")
+
+    def leave_followups(self, send: Callable[[str, str], None]) -> int:
+        """Follow up with employees who said they are on leave but did not send the request yet."""
+        now = self._now()
+        hour = time.localtime(now).tm_hour
+        if not FOLLOW_HOURS[0] <= hour < FOLLOW_HOURS[1]:
+            return 0
+        sent = 0
+        for phone, done, last in self.state.convos("leave", CONVO_MAX_AGE_S):
+            if done >= LEAVE_MAX_FOLLOWUPS or now - last < LEAVE_FOLLOW_EVERY_S:
+                continue
+            try:
+                self._throttle()
+                send(phone, "📝 Reminder: you told me you are on leave, but the leave request is not sent yet. "
+                            "Until you apply, the day counts as *absent*.\n\n" + commands.LEAVE_HELP)
+            except Exception:
+                log.exception("could not send a leave follow-up to %s", mask_phone(phone))
+                continue
+            self.state.note_followup(phone, now)
+            sent += 1
+        return sent
 
     def _remind(self, msg: IncomingText, employee) -> str:
         cmd = commands.parse_remind(msg.text)
@@ -354,10 +642,6 @@ class AttendanceHandler:
             self._say(msg, "⏰ That location is too old. Please share your current location again.")
             return "stale"
         self.state.set_location(phone, msg.lat, msg.lon)
-        pending = self._pending.pop(phone, None)
-        if pending and self._now() - pending.ts <= self.cfg.location_max_age_s:
-            self._say(msg, f"📍 Location received. Checking your {'video' if pending.turns else 'photo'} now…")
-            return self._submit(msg, phone, employee, pending)
         nxt = "video selfie" if self.rules_for(employee).get("proof") == "video" else "photo"
         self._say(msg, f"📍 Location received. Now send your {nxt}.")
         return "location_saved"
@@ -417,7 +701,7 @@ class AttendanceHandler:
             turns = self.state.challenge(phone, self.cfg.challenge_ttl_s)
             if turns is None:
                 if not need_video:
-                    self._say(msg, "📸 For your site a *photo* is enough. Please send a photo instead.")
+                    self._say(msg, "📸 A *photo* is enough. Please send a photo instead.")
                     return "video_not_needed"
                 self._say(msg, "⏰ I need a new video with the head turns I ask for.\n\n" + self._new_challenge(phone))
                 return "no_challenge"
@@ -425,7 +709,7 @@ class AttendanceHandler:
                 self._say(msg, _LIVENESS_REPLIES["too_long"] + "\n\n" + self._new_challenge(phone))
                 return "too_long"
         elif need_video:
-            self._say(msg, "🎥 Your site needs a short *video* to make sure it is really you.\n\n"
+            self._say(msg, "🎥 Please send a short *video* to make sure it is really you.\n\n"
                       + self._new_challenge(phone))
             return "liveness_required"
 
@@ -503,7 +787,7 @@ class AttendanceHandler:
 
     # ------------------------------------------------------------------ messages the bot sends first
     def run_outbox(self, send: Callable[[str, str], None]) -> int:
-        """Send due reminders / leave decisions. send(phone, text). Only to employees who wrote to
+        """Send due reminders, HR decisions and leave follow-ups. send(phone, text). Only to employees who wrote to
         the bot within contact_days (writing first to someone who never did is what gets numbers
         banned), at most OUTBOX_MAX_PER_RUN per run, with random pauses. Returns messages sent."""
         try:
@@ -537,6 +821,7 @@ class AttendanceHandler:
                 self.api.outbox_sent(done)
             except ApiError as exc:
                 log.warning("could not report sent reminders: %s", exc)
+        sent += self.leave_followups(send)
         if sent:
             log.info("sent %d reminder/notice message(s)", sent)
         return sent
@@ -558,21 +843,6 @@ class AttendanceHandler:
                     log.warning("verification %s for employee %s (%s)", outcome, employee.person_id, tag)
                     self._say(msg, _VERIFY_REPLIES[outcome] + retry())
                     return outcome
-                place = self._own_location(result, employee.person_id)
-                if group and place is None and any((f.get("location") or {}).get("reason") == "location_required"
-                                                   for f in result.get("faces") or []):
-                    place = {"ok": False, "reason": "location_required"}
-                if place and not place.get("ok"):
-                    if place.get("reason") == "location_required":
-                        self._pending[phone] = item
-                        self._say(msg, "📍 Your site needs your location. Please share your *current location* now "
-                                       "(📎 ➜ Location ➜ Send your current location). I will keep your "
-                                       f"{'video' if item.turns else 'photo'} for "
-                                       f"{self.cfg.location_max_age_s // 60} minutes.")
-                        return "location_required"
-                    if not group:   # in a group photo the backend refuses only the people outside
-                        self._say(msg, self._outside_text(place))
-                        return "outside_site"
                 marked = self.api.mark(path, item.kind, source=f"WA +{phone}", **fields)
             except ApiAuthError:
                 log.error("API key rejected by backend; check DEVICE_API_KEY")
@@ -602,8 +872,8 @@ class AttendanceHandler:
                 return "group_marked" if entries else "nobody_marked"
         rejected = [r for r in marked.get("rejected") or [] if r.get("person_id") == employee.person_id]
         if rejected:
-            self._say(msg, self._outside_text(rejected[0]))
-            return "outside_site"
+            self._say(msg, "🎥 Please send a short *video selfie* instead.\n\n" + self._new_challenge(phone))
+            return "video_required"
         entry = self._own_entry(marked, employee.person_id)
         if entry is None:
             log.error("mark response did not confirm employee %s: %s", employee.person_id, marked.get("attendance"))
@@ -614,14 +884,13 @@ class AttendanceHandler:
         return self._confirm(msg, entry, marked, employee.person_id)
 
     def _confirm(self, msg, entry: dict, marked: dict, person_id: int) -> str:
-        when = entry["check_in"].replace("T", " ")[:16]
-        site = f" at {entry['site']}" if entry.get("site") else ""
+        when = entry["check_in"][11:16]          # "2026-12-15T01:40:00" -> "01:40"
         action = entry.get("action") or ("check_in" if entry.get("newly_marked") else "already")
         if action == "check_in":
             missing = self._missing_ppe(marked, person_id)
             note = f"\n🦺 PPE missing: {', '.join(missing)}." if missing else ""
             log.info("check-in for employee %s", person_id)
-            self._say(msg, f"✅ Attendance marked for {entry['name']}: checked in {when}{site}.{note}\n"
+            self._say(msg, f"✅ Attendance marked for {entry['name']}: checked in {when}.{note}\n"
                            "Send again at the end of your shift to check out.")
             return "marked"
         if action == "check_out":
@@ -662,11 +931,9 @@ class AttendanceHandler:
         for r in marked.get("rejected") or []:
             name = r.get("name") or "?"
             if r.get("reason") == "video_required":
-                lines.append(f"🎥 {name}: not recorded, their site needs a video selfie from their own phone")
-            elif r.get("reason") == "location_required":
-                lines.append(f"📍 {name}: not recorded, share your current location first")
+                lines.append(f"🎥 {name}: not recorded, a video selfie from their own phone is needed")
             else:
-                lines.append(f"📍 {name}: not recorded, not at their work site")
+                lines.append(f"⚠️ {name}: not recorded")
         unknown = sum(1 for f in marked.get("faces") or [] if not f.get("known"))
         if unknown:
             lines.append(f"❓ {unknown} face{'s' if unknown > 1 else ''} not recognised")
@@ -683,19 +950,6 @@ class AttendanceHandler:
         if not any(f.get("known") and f.get("person_id") is not None for f in found):
             return "unknown_face"
         return "ok"
-
-    @staticmethod
-    def _outside_text(place: dict) -> str:
-        if place.get("reason") == "location_required":
-            return "📍 Please share your *current location* first, then send again."
-        far = f" You are about {place['distance_m']} m from {place['site']}." if place.get("distance_m") is not None \
-            and place.get("site") else ""
-        return f"📍 You are not at your work site, so attendance was not recorded.{far}"
-
-    @staticmethod
-    def _own_location(result: dict, expected_id: int) -> dict | None:
-        return next((f.get("location") for f in result.get("faces") or []
-                     if f.get("person_id") == expected_id and f.get("known")), None)
 
     @staticmethod
     def _check_identity(result: dict, expected_id: int) -> str:

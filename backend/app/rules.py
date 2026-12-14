@@ -1,7 +1,6 @@
 """Attendance rules: what proof a person must send and which PPE they must wear.
 
-Set per site (Sites & settings), with company-wide defaults for people without a site or for
-sites that leave a rule on "default":
+Company-wide, set in Settings > General (sites were removed: the same rules apply to everyone):
 
 - proof "video": WhatsApp attendance needs a selfie video with the head-turn check (liveness).
   Suits office staff: one person, a phone in hand, no PPE.
@@ -18,7 +17,7 @@ import os
 
 from sqlalchemy.orm import Session
 
-from .db import AppSetting, Person, Site
+from .db import AppSetting, Person
 
 # Gloves and glasses were dropped (too unreliable on real site photos); old settings that still
 # list them are filtered through this tuple everywhere.
@@ -44,21 +43,12 @@ def save_defaults(db: Session, values: dict) -> dict:
     return defaults(db)
 
 
-def for_site(db: Session, site: Site | None, base: dict | None = None) -> dict:
-    base = base or defaults(db)
-    return {
-        "proof": (site.proof if site and site.proof in PROOFS else base["proof"]),
-        "ppe_required": [k for k in (site.ppe_required if site and site.ppe_required is not None
-                                     else base["ppe_required"]) if k in PPE_ITEMS],
-        "group_photos": bool(base["group_photos"]),
-        "site": site.name if site else None,
-        "needs_location": bool(site and site.lat is not None and site.lon is not None),
-    }
-
-
 def for_person(db: Session, person: Person | None, base: dict | None = None) -> dict:
-    site = db.get(Site, person.site_id) if person is not None and person.site_id else None
-    return for_site(db, site, base)
+    """The rules for a person: the company defaults (the same for everyone)."""
+    base = base or defaults(db)
+    return {"proof": base["proof"] if base["proof"] in PROOFS else "video",
+            "ppe_required": [k for k in base["ppe_required"] if k in PPE_ITEMS],
+            "group_photos": bool(base["group_photos"]), "site": None, "needs_location": False}
 
 
 def required_ppe(ppe: dict | None, required) -> dict | None:

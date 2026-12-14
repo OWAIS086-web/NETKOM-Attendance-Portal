@@ -122,5 +122,8 @@ class AttendanceApi:
         return self._json("POST", "/api/bot/leave", {"person_id": int(person_id), "start": start, "end": end,
                                                       "kind": kind, "note": note})
 
+    def request_help(self, person_id: int, kind: str = "login", note: str | None = None) -> dict:
+        return self._json("POST", "/api/bot/help", {"person_id": int(person_id), "kind": kind, "note": note})
+
     def close(self) -> None:
         self._client.close()

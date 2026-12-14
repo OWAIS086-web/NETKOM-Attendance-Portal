@@ -1,4 +1,4 @@
-"""Reminders, leave requests, proof photos/videos, group check-ins, training photo deletion."""
+"""Reminder rounds, leave and login requests, proof photos/videos, group check-ins, training photo deletion."""
 import json
 from datetime import date, datetime, time, timedelta
 
@@ -13,7 +13,7 @@ from sqlalchemy.pool import StaticPool
 
 from app import botapi, proofs
 from app import worktime as W
-from app.db import Attendance, Base, BotMessage, Holiday, Leave, Person, Shift
+from app.db import Attendance, Base, BotMessage, Person
 
 
 @pytest.fixture
@@ -26,7 +26,6 @@ def db():
 
 @pytest.fixture
 def people(db, monkeypatch):
-    db.add(Shift(name="Day", start=time(8), end=time(17), workdays="012345", is_default=True))
     ali, sara, nophone = Person(name="Ali Khan"), Person(name="Sara Noor"), Person(name="Nob")
     db.add_all([ali, sara, nophone])
     db.commit()
@@ -61,11 +60,47 @@ def test_check_in_reminder_only_when_due_and_not_checked_in(db, people):
     botapi.queue_reminders(db, datetime.combine(MON, time(8, 5)))
     assert keys(db) == [f"in:{ali.id}"]                            # Sara is in; Nob has no WhatsApp
     botapi.queue_reminders(db, datetime.combine(MON, time(8, 30)))
-    assert db.query(BotMessage).count() == 1                       # once a day
-    assert "not checked in" in db.query(BotMessage).one().text
+    assert db.query(BotMessage).count() == 1                       # once per round
+    assert "check-in for today is missing" in db.query(BotMessage).one().text
 
 
-def test_own_times_off_leave_holiday_and_days_off(db, people):
+def test_reminder_rounds_stop_once_checked_in(db, people, monkeypatch):
+    ali, sara, _ = people
+    for hh in (8, 9, 10):
+        botapi.queue_reminders(db, datetime.combine(MON, time(hh, 2)))
+    assert keys(db).count(f"in:{ali.id}") == 3 and keys(db).count(f"in:{sara.id}") == 3
+    assert "Reminder 3 of 4" in db.query(BotMessage).filter(BotMessage.key.endswith(":1000")).first().text
+    W.record_scan(db, ali.id, "WA", when=datetime.combine(MON, time(10, 30)))
+    botapi.queue_reminders(db, datetime.combine(MON, time(11, 1)))
+    assert keys(db).count(f"in:{ali.id}") == 3 and keys(db).count(f"in:{sara.id}") == 4
+    # a round queued before the check-in but not yet sent is dropped, not sent
+    monkeypatch.setattr(botapi, "queue_reminders", lambda db: None)
+    c = client(db, botapi.router)
+    db.query(BotMessage).update({BotMessage.created_at: datetime.now()})
+    db.commit()
+    real_attendance = db.query(Attendance).filter_by(person_id=ali.id).one()
+    real_attendance.day = date.today()
+    for m in db.query(BotMessage):
+        m.key = m.key.replace(str(MON), str(date.today()))
+    db.commit()
+    box = c.get("/api/bot/outbox").json()["messages"]
+    assert {m["person_id"] for m in box} == {sara.id}
+    assert db.query(BotMessage).filter_by(person_id=ali.id, result="cancelled").count() == 3
+
+
+def test_no_reminder_with_leave_asked_for(db, people):
+    ali, sara, _ = people
+    c = client(db, botapi.router)
+    r = c.post("/api/bot/leave", json={"person_id": ali.id, "start": str(date.today()), "end": str(date.today()),
+                                       "kind": "sick"})
+    assert r.status_code == 200 and r.json()["status"] == "pending"
+    assert c.post("/api/bot/leave", json={"person_id": ali.id, "start": str(date.today()),
+                                          "end": str(date.today())}).status_code == 409
+    botapi.queue_reminders(db, datetime.combine(date.today(), time(8, 1)))
+    assert keys(db) == [f"in:{sara.id}"]
+
+
+def test_own_times_and_off_every_day(db, people):
     ali, sara, _ = people
     ali.remind_in, sara.remind_in = "09:30", "off"
     db.commit()
@@ -73,22 +108,9 @@ def test_own_times_off_leave_holiday_and_days_off(db, people):
     assert keys(db) == []
     botapi.queue_reminders(db, datetime.combine(MON, time(9, 31)))
     assert keys(db) == [f"in:{ali.id}"]
-    tue = MON + timedelta(days=1)
-    db.add(Leave(person_id=ali.id, start=tue, end=tue, kind="sick", status="approved"))
-    db.commit()
-    botapi.queue_reminders(db, datetime.combine(tue, time(10)))
-    assert keys(db) == [f"in:{ali.id}"]                            # on leave: no reminder
-    wed = MON + timedelta(days=2)
-    db.add(Leave(person_id=ali.id, start=wed, end=wed, kind="sick", status="pending"))
-    db.commit()
-    botapi.queue_reminders(db, datetime.combine(wed, time(10)))
-    assert keys(db).count(f"in:{ali.id}") == 2                     # pending leave does not count yet
     sun = MON + timedelta(days=6)
     botapi.queue_reminders(db, datetime.combine(sun, time(10)))
-    db.add(Holiday(day=MON + timedelta(days=3), name="National day"))
-    db.commit()
-    botapi.queue_reminders(db, datetime.combine(MON + timedelta(days=3), time(10)))
-    assert keys(db).count(f"in:{ali.id}") == 2                     # Sunday off and the holiday: none
+    assert keys(db).count(f"in:{ali.id}") == 2                     # no shifts or holidays: every day
 
 
 def test_check_out_reminder_and_window(db, people):
@@ -105,8 +127,11 @@ def test_check_out_reminder_and_window(db, people):
 def test_reminders_switched_off(db, people):
     c = client(db, botapi.router)
     cfg = c.get("/api/bot/settings").json()
-    assert cfg["groups"] == ["UAE NETKOM HSE PROGRAM"] and cfg["check_in"] == "08:00"
-    assert c.put("/api/bot/settings", json={**cfg, "reminders": False, "check_in": "7:5"}).status_code == 422
+    assert cfg["groups"] == ["UAE NETKOM HSE PROGRAM"] and cfg["reminder_times"] == ["08:00", "09:00", "10:00", "11:00"]
+    assert c.put("/api/bot/settings", json={**cfg, "reminder_times": ["7:5"]}).status_code == 422
+    assert c.put("/api/bot/settings", json={**cfg, "reminder_times": ["07:00"] * 5}).status_code == 422
+    assert c.put("/api/bot/settings", json={**cfg, "reminder_times": ["10:00", "7:30"]}).json()["reminder_times"] \
+        == ["07:30", "10:00"]
     assert c.put("/api/bot/settings", json={**cfg, "reminders": False}).json()["reminders"] is False
     botapi.queue_reminders(db, datetime.combine(MON, time(9)))
     assert keys(db) == []
@@ -137,27 +162,31 @@ def test_reminder_times_from_chat(db, people):
     assert c.put(f"/api/bot/reminders/{ali.id}", json={"check_in": "off", "check_out": "off"}).json()["check_in"] == "off"
 
 
-def test_leave_request_pending_until_approved(db, people):
-    from app import admin_api
-    ali, *_ = people
-    c = client(db, botapi.router, admin_api.router)
-    tomorrow = date.today() + timedelta(days=1)
-    lv = c.post("/api/bot/leave", json={"person_id": ali.id, "start": str(tomorrow), "end": str(tomorrow),
-                                        "kind": "sick", "note": "fever"}).json()
-    assert lv["status"] == "pending" and lv["source"] == "whatsapp"
-    assert c.post("/api/bot/leave", json={"person_id": ali.id, "start": str(tomorrow), "end": str(tomorrow)}
-                  ).status_code == 409                                       # overlaps the request
-    assert W.Calendar(db, tomorrow, tomorrow).leave_on(ali.id, tomorrow) is None   # not counted yet
-    c.put(f"/api/leaves/{lv['id']}/decision", json={"approve": True})
-    assert W.Calendar(db, tomorrow, tomorrow).leave_on(ali.id, tomorrow) is not None
-    msg = db.query(BotMessage).one()
-    assert msg.person_id == ali.id and "approved" in msg.text
-    c.put(f"/api/leaves/{lv['id']}/decision", json={"approve": False})
-    assert "not approved" in db.query(BotMessage).order_by(BotMessage.id.desc()).first().text
-    # HR-added leave is approved at once and sends no WhatsApp message
-    hr = c.post("/api/leaves", json={"person_id": ali.id, "start": str(tomorrow + timedelta(days=5)),
-                                      "end": str(tomorrow + timedelta(days=5))}).json()
-    assert hr["status"] == "approved" and db.query(BotMessage).count() == 2
+def test_old_single_check_in_time_becomes_the_first_round(db):
+    from app.db import AppSetting
+    db.add(AppSetting(key=botapi.KEY, value={"check_in": "08:30", "reminders": True}))
+    db.commit()
+    assert botapi.settings(db)["reminder_times"] == ["08:30", "09:00", "10:00", "11:00"]
+
+
+def test_hr_decides_leave_and_login_requests_and_employee_is_told(db, people):
+    from app import reports
+    ali, sara, _ = people
+    c = client(db, botapi.router)
+    lv = c.post("/api/bot/leave", json={"person_id": ali.id, "start": str(MON), "end": str(MON),
+                                        "kind": "sick"}).json()
+    h = c.post("/api/bot/help", json={"person_id": sara.id, "kind": "login", "note": "forgot password"}).json()
+    assert h["already"] is False
+    assert c.post("/api/bot/help", json={"person_id": sara.id}).json()["already"] is True
+    req = c.get("/api/bot/requests").json()
+    assert [x["id"] for x in req["leave"]] == [lv["id"]] and req["help"][0]["name"] == "Sara Noor"
+    assert c.put(f"/api/bot/requests/leave/{lv['id']}", json={"approve": True}).json()["status"] == "approved"
+    assert c.put(f"/api/bot/requests/help/{h['id']}", json={"approve": True}).json()["status"] == "approved"
+    texts = {m.person_id: m.text for m in db.query(BotMessage)}
+    assert "approved" in texts[ali.id] and "HR will contact you" in texts[sara.id]
+    rep = reports.build_report(db, MON, MON)
+    row = next(p for p in rep["people"] if p["id"] == ali.id)
+    assert row["leave_days"] == 1 and row["absent"] == 0 and row["calendar"][str(MON)] == "leave"
 
 
 # ------------------------------------------------------------------ proofs and group check-ins
@@ -191,13 +220,13 @@ def test_group_photo_checkin_only_with_proof_and_photo_time(db, tmp_path, monkey
     db.add_all([a, b])
     db.commit()
     crew = lambda: {"people": [{"person_id": p.id, "ppe": {}, "face": None} for p in (a, b)], "faces": []}  # noqa: E731
-    t = datetime.now() - timedelta(hours=3)
+    t = datetime.combine(date.today(), time(9))    # same day as the later scan, whatever the clock says
     out = attach_attendance(crew(), db, "WA group", proof=(_jpeg(), False), when=t, checkin_only=True)
     assert [e["action"] for e in out["attendance"]] == ["check_in", "check_in"]
     recs = db.query(Attendance).all()
     assert all(r.check_in == t for r in recs)                               # time the photo was taken
     assert recs[0].proof_in == recs[1].proof_in and proofs.path(recs[0].proof_in)   # one file for the crew
-    later = attach_attendance(crew(), db, "WA group", proof=(_jpeg(), False), checkin_only=True)
+    later = attach_attendance(crew(), db, "WA group", proof=(_jpeg(), False), checkin_only=True, when=t + timedelta(hours=3))
     assert [e["action"] for e in later["attendance"]] == ["already", "already"]     # never a check-out
     assert all(r.check_out is None for r in db.query(Attendance))
     # with saving switched off nothing is stored
@@ -226,13 +255,11 @@ def test_training_photo_delete_one(tmp_path, monkeypatch):
         training.delete_photo("../labels.jsonl")
 
 
-def test_group_page_lists_photos_present_absent_and_leave(db, tmp_path, monkeypatch):
+def test_group_page_lists_photos_present_and_absent(db, tmp_path, monkeypatch):
     from app.main import attach_attendance, group_day, log_group_photo
     monkeypatch.setattr(proofs, "ROOT", tmp_path / "proofs")
     a, b, c, d = Person(name="A"), Person(name="B"), Person(name="C"), Person(name="D")
     db.add_all([a, b, c, d])
-    db.commit()
-    db.add(Leave(person_id=d.id, start=date.today(), end=date.today(), kind="sick", status="approved"))
     db.commit()
     t = datetime.now().replace(microsecond=0)
     res = {"people": [{"person_id": p.id, "ppe": {"helmet": p is a, "safety_glasses": False}, "face": None}
@@ -249,7 +276,7 @@ def test_group_page_lists_photos_present_absent_and_leave(db, tmp_path, monkeypa
     assert [p["name"] for p in page["present"]] == ["A", "B"]
     first = page["photos"][0]["people"][0]["ppe"]
     assert first["helmet"] is True and "safety_glasses" not in first        # only the required items
-    assert {p["name"]: p["leave"] for p in page["not_seen"]} == {"C": None, "D": "sick"}
+    assert [p["name"] for p in page["not_seen"]] == ["C", "D"] and "leave" not in page["not_seen"][0]
 
 
 def test_group_sync_request_reaches_the_bot_once(db, people, monkeypatch):
@@ -261,3 +288,24 @@ def test_group_sync_request_reaches_the_bot_once(db, people, monkeypatch):
     done = c.post("/api/bot/group-sync/done", json={"requested_at": req, "note": "asked WhatsApp for 1 group"}).json()
     assert done["done_at"] and done["note"] == "asked WhatsApp for 1 group"
     assert c.get("/api/bot/outbox").json()["sync_request"] is None
+
+
+def test_reminder_points_to_the_app_and_stops_when_checked_in_there(db, people, monkeypatch):
+    ali, sara, _ = people
+    today = date.today()
+    botapi.queue_reminders(db, datetime.combine(today, time(8, 1)))
+    msg = db.query(BotMessage).filter_by(person_id=ali.id).one()
+    assert "Please check in on *ConnectsPlus*" in msg.text
+    c = client(db, botapi.router)
+    r = c.post("/api/bot/help", json={"person_id": ali.id, "kind": "app_checkin", "note": "checked in on the app"})
+    assert r.json()["status"] == "noted"
+    assert c.post("/api/bot/help", json={"person_id": ali.id, "kind": "app_checkin"}).json()["already"] is True
+    botapi.queue_reminders(db, datetime.combine(today, time(9, 1)))
+    assert keys(db).count(f"in:{ali.id}") == 1 and keys(db).count(f"in:{sara.id}") == 2
+    monkeypatch.setattr(botapi, "queue_reminders", lambda db: None)
+    sent_to = {m["person_id"] for m in c.get("/api/bot/outbox").json()["messages"]}
+    assert ali.id not in sent_to and sara.id in sent_to                # the queued 08:00 one is dropped too
+    p = c.post("/api/bot/help", json={"person_id": ali.id, "kind": "problem", "note": "shows absent"}).json()
+    assert c.put(f"/api/bot/requests/help/{r.json()['id']}", json={"approve": True}).status_code == 400
+    c.put(f"/api/bot/requests/help/{p['id']}", json={"approve": True})
+    assert "resolved" in db.query(BotMessage).filter(BotMessage.key.startswith("help:")).one().text

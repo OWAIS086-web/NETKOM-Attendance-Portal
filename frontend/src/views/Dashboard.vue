@@ -23,7 +23,7 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
     <div>
       <p class="muted eyebrow">{{ new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) }}</p>
       <h1>{{ greeting }}, {{ auth.username }}</h1>
-      <p class="muted">Here is today's attendance and safety overview for NETKOM sites.</p>
+      <p class="muted">Here is today's attendance and safety overview for NETKOM.</p>
     </div>
     <div class="actions">
       <router-link to="/detect"><button>Scan &amp; mark attendance</button></router-link>
@@ -33,12 +33,11 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
 
   <p v-if="error" class="err">{{ error }}</p>
   <template v-if="d">
-    <p v-if="d.holiday" class="panel holiday">🎉 Today is a holiday: <b>{{ d.holiday }}</b></p>
     <section class="stats">
       <div class="stat panel" style="--i: 0"><small>Registered staff</small><b>{{ d.total_people }}</b><span class="muted">face profiles</span></div>
       <div class="stat panel" style="--i: 1"><small>Present today</small><b class="ok">{{ d.present_today }}</b><span class="muted">{{ rate }}% of staff</span></div>
       <div class="stat panel" style="--i: 2"><small>Absent today</small><b class="err">{{ d.absent_today }}</b>
-        <span class="muted">not yet scanned{{ d.on_leave_today ? ` · ${d.on_leave_today} on leave` : '' }}</span></div>
+        <span class="muted">not yet scanned</span></div>
       <div class="stat panel" style="--i: 3"><small>Full PPE today</small><b class="acc">{{ d.ppe_compliant_today }}</b><span class="muted">{{ ppeRate }}% of present</span></div>
     </section>
 
@@ -64,15 +63,6 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
             <circle cx="50" cy="50" r="42" class="fg alt" :style="{ strokeDasharray: CIRC, strokeDashoffset: CIRC * (1 - ppeRate / 100) }" /></svg>
           <b>{{ ppeRate }}%</b><small>PPE compliance</small>
         </div>
-      </div>
-    </section>
-
-    <section v-if="d.by_site.length" class="panel">
-      <h3>Present by site</h3>
-      <div v-for="s in d.by_site" :key="s.site" class="siterow">
-        <span>{{ s.site }}</span>
-        <div class="sitebar"><i :style="{ width: (s.staff ? Math.min(100, (100 * s.present) / s.staff) : 100) + '%' }" /></div>
-        <b>{{ s.present }}<span v-if="s.staff" class="muted"> / {{ s.staff }}</span></b>
       </div>
     </section>
 
@@ -118,10 +108,6 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
 .checkin .who .muted { font-size: 13px; }
 .checkin .dot { width: 10px; height: 10px; border-radius: 50%; } .dot.good { background: var(--ok); } .dot.bad { background: var(--bad); }
 .grow { flex: 1; }
-.holiday { color: #fde68a; border-color: #4a3a0b; }
-.siterow { display: grid; grid-template-columns: minmax(90px, 200px) 1fr auto; gap: 12px; align-items: center; padding: 6px 0; }
-.sitebar { height: 10px; background: #0b1220; border-radius: 5px; overflow: hidden; }
-.sitebar i { display: block; height: 100%; background: linear-gradient(90deg, #0f766e, #2dd4bf); border-radius: 5px; }
 @keyframes rise { from { opacity: 0; transform: translateY(12px); } }
 @keyframes grow { from { transform: scaleY(0); } }
 @media (max-width: 1024px) { .stats { grid-template-columns: repeat(2, 1fr); } .grid2 { grid-template-columns: 1fr; } }

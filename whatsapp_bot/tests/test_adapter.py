@@ -39,7 +39,8 @@ def client(pn=None):
     return c
 
 
-def test_phone_sender_message_is_translated_and_replies():
+def test_phone_sender_message_is_translated_and_replies(monkeypatch):
+    monkeypatch.setattr("bot.wa_adapter.time.sleep", lambda s: None)
     c = client()
     m = to_incoming(c, event())
     assert (m.msg_id, m.sender_phone, m.declared_size, m.is_forwarded) == ("ABC", "923001234567", 123, True)
@@ -48,7 +49,7 @@ def test_phone_sender_message_is_translated_and_replies():
     m.reply("ok")
     m.read()
     m.typing(True)
-    assert c.sent == [('reply', 'ok'), ('read', ('ABC',)), ('presence', 0)]
+    assert c.sent == [('presence', 0), ('reply', 'ok'), ('read', ('ABC',)), ('presence', 0)]   # "typing..." first
 
 
 def test_non_image_message_ignored():

@@ -80,7 +80,7 @@ def test_video_needs_a_current_challenge(live, be):
     assert live.handle(video(live, data=MP4 + b"1")) == "marked"
     assert b'name="liveness_turns"\r\n\r\n3' in be.forms[0]
     assert b'name="check_location"\r\n\r\ntrue' in be.forms[0]
-    assert "checked in" in live.replies[-1] and "Tower A" in live.replies[-1]
+    assert "checked in" in live.replies[-1] and "Tower A" not in live.replies[-1]   # no sites any more
     assert live.state.challenge(PHONE, 600) is None       # used up
 
 
@@ -89,25 +89,6 @@ def test_liveness_failure_gives_reason_and_new_challenge(live, be):
     be.liveness_error = "no_head_turn"
     assert live.handle(video(live)) == "liveness_failed"
     assert "head turning" in live.replies[0] and "LEFT ➜ RIGHT ➜ LEFT" in live.replies[0]
-    assert "/api/attendance/mark" not in be.calls
-
-
-def test_location_required_keeps_video_until_location_arrives(live, be):
-    live.state.set_challenge(PHONE, 3)
-    be.location = {"ok": False, "reason": "location_required", "site": "Tower A"}
-    assert live.handle(video(live)) == "location_required"
-    assert "current location" in live.replies[-1]
-    be.location = {"ok": True, "site": "Tower A", "distance_m": 40}
-    assert live.handle_location(location(live)) == "marked"
-    assert b'name="lat"\r\n\r\n24.86' in be.forms[-1] and be.calls[-1] == "/api/attendance/mark"
-
-
-def test_outside_site_is_refused_with_distance(live, be):
-    live.state.set_challenge(PHONE, 3)
-    be.location = {"ok": False, "reason": "outside_site", "site": "Tower A", "distance_m": 2300}
-    live.state.set_location(PHONE, 1.0, 1.0)
-    assert live.handle(video(live)) == "outside_site"
-    assert "2300 m from Tower A" in live.replies[-1]
     assert "/api/attendance/mark" not in be.calls
 
 

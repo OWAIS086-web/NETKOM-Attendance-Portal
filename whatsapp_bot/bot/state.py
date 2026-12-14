@@ -19,6 +19,8 @@ class StateStore:
             CREATE TABLE IF NOT EXISTS challenges(phone TEXT PRIMARY KEY, turns INTEGER, ts REAL);
             CREATE TABLE IF NOT EXISTS locations(phone TEXT PRIMARY KEY, lat REAL, lon REAL, ts REAL);
             CREATE TABLE IF NOT EXISTS contacts(phone TEXT PRIMARY KEY, ts REAL);
+            CREATE TABLE IF NOT EXISTS convo(phone TEXT PRIMARY KEY, topic TEXT, ts REAL,
+                                             followups INTEGER DEFAULT 0, follow_ts REAL);
             CREATE TABLE IF NOT EXISTS group_msgs(chat TEXT, id TEXT, ts REAL, from_me INTEGER,
                                                   PRIMARY KEY(chat, id));
             """
@@ -120,6 +122,36 @@ class StateStore:
             self._db.execute("DELETE FROM messages WHERE ts<?", (cutoff,))
             self._db.execute("DELETE FROM images WHERE ts<?", (cutoff,))
             self._db.execute("DELETE FROM group_msgs WHERE ts<?", (cutoff,))
+            self._db.execute("DELETE FROM convo WHERE ts<?", (time.time() - 7 * 86400,))
+
+    # ---- what the bot is waiting for in a chat (e.g. the dates of a leave request)
+    def set_convo(self, phone: str, topic: str, ts: float | None = None) -> None:
+        now = ts or time.time()
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO convo(phone, topic, ts, followups, follow_ts) VALUES(?,?,?,0,?)",
+                             (phone, topic, now, now))
+
+    def convo(self, phone: str, max_age_s: int) -> dict | None:
+        with self._lock:
+            row = self._db.execute("SELECT topic, ts, followups, follow_ts FROM convo WHERE phone=?", (phone,)).fetchone()
+        if not row or time.time() - row[1] > max_age_s:
+            return None
+        return {"topic": row[0], "ts": row[1], "followups": row[2], "follow_ts": row[3]}
+
+    def clear_convo(self, phone: str) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM convo WHERE phone=?", (phone,))
+
+    def convos(self, topic: str, max_age_s: int) -> list[tuple[str, int, float]]:
+        """(phone, followups sent, last message or follow-up time) for open chats on a topic."""
+        with self._lock:
+            return self._db.execute("SELECT phone, followups, follow_ts FROM convo WHERE topic=? AND ts>?",
+                                    (topic, time.time() - max_age_s)).fetchall()
+
+    def note_followup(self, phone: str, ts: float | None = None) -> None:
+        with self._lock:
+            self._db.execute("UPDATE convo SET followups=followups+1, follow_ts=? WHERE phone=?",
+                             (ts or time.time(), phone))
 
     def close(self) -> None:
         self._db.close()

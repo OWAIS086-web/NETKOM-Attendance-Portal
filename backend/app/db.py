@@ -134,7 +134,7 @@ class Attendance(Base):
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id", ondelete="SET NULL"), nullable=True)
     # {"in": {"lat", "lon", "distance_m"}, "out": {...}} when a location was sent
     location: Mapped[dict | None] = mapped_column(JSON, nullable=True)
-    liveness: Mapped[str | None] = mapped_column(String(20), nullable=True)  # passed | not_checked
+    liveness: Mapped[str | None] = mapped_column(String(20), nullable=True)  # passed | no_turn | not_checked
     # photo / video the check-in and check-out were made from (path under data/proofs)
     proof_in: Mapped[str | None] = mapped_column(String(120), nullable=True)
     proof_out: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -156,7 +156,7 @@ class GroupPhoto(Base):
 
 
 class BotMessage(Base):
-    """A message the WhatsApp bot sends first: a reminder or a leave decision. `key` makes each
+    """A message the WhatsApp bot sends first: a reminder, or HR's answer to a request. `key` makes each
     one unique (e.g. one check-in reminder per person per day); sent_at is set once delivered."""
     __tablename__ = "bot_messages"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -166,6 +166,21 @@ class BotMessage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     result: Mapped[str | None] = mapped_column(String(20), nullable=True)   # sent | skipped
+
+
+class HelpRequest(Base):
+    """From the WhatsApp chat, for HR: kind "login" (forgotten login, approved by the HR Manager
+    first), "problem" (an attendance problem the bot could not solve) or "app_checkin" (the
+    employee says they checked in on the attendance app; status "noted"). The employee is told
+    on WhatsApp when HR decides."""
+    __tablename__ = "help_requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    person_id: Mapped[int] = mapped_column(ForeignKey("people.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(20), default="login")
+    note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    status: Mapped[str] = mapped_column(String(10), default="pending")   # pending | approved | rejected | noted
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class LoginFailure(Base):

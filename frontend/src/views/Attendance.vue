@@ -4,8 +4,6 @@ import { api, ymd, sourceLabel, download, hm, PPE_ITEMS } from '../api'
 import AuthMedia from '../components/AuthMedia.vue'
 
 const people = ref([])
-const sites = ref([])
-const siteId = ref('')            // '' = all sites
 const selected = ref([])          // empty = everyone
 const search = ref('')
 const period = ref('month')       // week | month | year | custom
@@ -48,8 +46,7 @@ const filtered = computed(() => people.value.filter((p) => p.name.toLowerCase().
 const query = computed(() => {
   const [s, e] = range.value
   const ids = selected.value.length ? `&person_ids=${selected.value.join(',')}` : ''
-  const site = siteId.value ? `&site_id=${siteId.value}` : ''
-  return `start=${ymd(s)}&end=${ymd(e)}${ids}${site}`
+  return `start=${ymd(s)}&end=${ymd(e)}${ids}`
 })
 
 async function load() {
@@ -80,13 +77,12 @@ const monthKeys = computed(() => {
 const today = ymd(new Date())
 
 function monthCount(p, key) { return p.records.filter((r) => r.day.startsWith(key)).length }
-// Day cell: status from the report calendar (present, absent, leave:<kind>, holiday, off, pending)
-const STATUS = { present: ['yes', '✔', 'Present'], absent: ['no', '', 'Absent'], holiday: ['hol', 'H', 'Holiday'],
-  off: ['off', '', 'Day off'], pending: ['future', '', 'Today'] }
+// Day cell: status from the report calendar (present, absent, pending = today)
+const STATUS = { present: ['yes', '✔', 'Present'], absent: ['no', '', 'Absent'], leave: ['leave', 'L', 'Leave (approved)'],
+  pending: ['future', '', 'Today'] }
 function cell(p, d) {
   const st = p.calendar[d]
   if (!st) return ['future', '', '']
-  if (st.startsWith('leave:')) return ['leave', 'L', 'Leave: ' + st.slice(6)]
   return STATUS[st] || ['future', '', st]
 }
 const fileName = (ext) => `attendance_${ymd(range.value[0])}_${ymd(range.value[1])}.${ext}`
@@ -106,10 +102,10 @@ const single = computed(() => (report.value?.people.length === 1 ? report.value.
 const ppeText = (p) => (p ? PPE_ITEMS.filter((i) => i.key in p).map((i) => `${p[i.key] ? '✔' : '✘'} ${i.label}`).join(' · ') : 'No PPE check')
 
 onMounted(async () => {
-  ;[people.value, sites.value] = await Promise.all([api.get('/api/people'), api.get('/api/sites')])
+  people.value = await api.get('/api/people')
   load()
 })
-watch([range, selected, siteId], load, { deep: true })
+watch([range, selected], load, { deep: true })
 </script>
 
 <template>
@@ -129,7 +125,7 @@ watch([range, selected, siteId], load, { deep: true })
       <div v-else class="nav dates">
         <input type="date" v-model="customStart" aria-label="Start date" /><span class="muted">to</span><input type="date" v-model="customEnd" aria-label="End date" />
       </div>
-      <select v-model="siteId" aria-label="Site"><option value="">All sites</option><option v-for="s in sites" :key="s.id" :value="s.id">{{ s.name }}</option></select>
+      
       <div class="csv row">
         <button class="ghost" :disabled="!report" @click="exportFile('csv')">CSV</button>
         <button :disabled="!report" @click="exportFile('xlsx')">Payroll Excel</button>
@@ -158,15 +154,14 @@ watch([range, selected, siteId], load, { deep: true })
           <h3>Summary</h3>
           <p v-if="!report.people.length" class="muted">No people.</p>
           <div v-else class="summary-wrap"><table>
-            <thead><tr><th>Name</th><th>Present</th><th class="hide-sm">Working days</th><th class="hide-sm">Absent</th><th class="hide-sm">Leave</th>
-              <th class="hide-sm">Late</th><th class="hide-sm">Hours</th><th class="hide-sm">Overtime</th><th>Attendance</th></tr></thead>
+            <thead><tr><th>Name</th><th>Present</th><th class="hide-sm">Days</th><th class="hide-sm">Absent</th><th class="hide-sm">Leave</th>
+              <th class="hide-sm">Hours</th><th>Attendance</th></tr></thead>
             <tbody>
               <tr v-for="p in report.people" :key="p.id">
-                <td>{{ p.name }}<small v-if="p.site || p.shift" class="muted sub">{{ [p.site, p.shift].filter(Boolean).join(' · ') }}</small></td>
+                <td>{{ p.name }}</td>
                 <td>{{ p.present }}<span class="show-sm muted">/{{ p.days }}</span></td><td class="hide-sm">{{ p.days }}</td>
                 <td class="hide-sm" :class="{ err: p.absent }">{{ p.absent }}</td><td class="hide-sm">{{ p.leave_days }}</td>
-                <td class="hide-sm" :class="{ warn: p.late_days }">{{ p.late_days ? `${p.late_days}× (${hm(p.late_min)})` : '–' }}</td>
-                <td class="hide-sm">{{ hm(p.worked_min) }}</td><td class="hide-sm">{{ p.overtime_min ? hm(p.overtime_min) : '–' }}</td>
+                <td class="hide-sm">{{ hm(p.worked_min) }}</td>
                 <td><div class="bar"><i :style="{ width: p.percent + '%' }" /></div> {{ p.percent }}%</td>
               </tr>
             </tbody>
@@ -175,7 +170,7 @@ watch([range, selected, siteId], load, { deep: true })
 
         <div v-if="report.people.length" class="panel scroll">
           <h3>{{ monthly ? 'By month' : 'By day' }}</h3>
-          <p v-if="!monthly" class="legend muted"><i class="yes" /> present <i class="no" /> absent <i class="leave" /> leave <i class="hol" /> holiday <i class="off" /> day off</p>
+          <p v-if="!monthly" class="legend muted"><i class="yes" /> present <i class="no" /> absent <i class="leave" /> leave</p>
           <table class="gridtable">
             <thead>
               <tr>
@@ -200,14 +195,13 @@ watch([range, selected, siteId], load, { deep: true })
           <h3>{{ single.name }}: log</h3>
           <p v-if="!single.records.length" class="muted">No attendance in this range.</p>
           <div v-else class="summary-wrap"><table>
-            <thead><tr><th>Date</th><th>In</th><th>Out</th><th>Hours</th><th>Late</th><th>Overtime</th><th>Site</th><th>Source</th><th>PPE (required items)</th><th>Photo / video</th></tr></thead>
+            <thead><tr><th>Date</th><th>In</th><th>Out</th><th>Hours</th><th>Source</th><th>PPE (required items)</th><th>Photo / video</th></tr></thead>
             <tbody>
               <tr v-for="r in single.records" :key="r.day">
-                <td>{{ r.day }}<small v-if="r.day_type !== 'workday'" class="muted"> ({{ r.day_type }})</small></td>
+                <td>{{ r.day }}</td>
                 <td>{{ r.check_in.slice(11, 16) }}</td><td>{{ r.check_out ? r.check_out.slice(11, 16) : '–' }}</td>
-                <td>{{ hm(r.worked_min) || '–' }}</td><td :class="{ warn: r.late_min }">{{ r.late_min ? r.late_min + ' min' : '–' }}</td>
-                <td>{{ r.overtime_min ? hm(r.overtime_min) : '–' }}</td><td>{{ r.site || '' }}</td>
-                <td>{{ sourceLabel(r.source) }}<span v-if="r.liveness === 'passed'" class="badge ok" title="Live video check passed">live</span></td>
+                <td>{{ hm(r.worked_min) || '–' }}</td>
+                <td>{{ sourceLabel(r.source) }}<span v-if="r.liveness === 'passed'" class="badge ok" title="Live video check passed">live</span><span v-else-if="r.liveness === 'no_turn'" class="badge warn" title="Video without a head turn: the face was recognised but the live check could not run. Open the video to check.">no turn</span></td>
                 <td>{{ ppeText(r.ppe) }}</td>
                 <td class="nowrap">
                   <button v-if="r.proof_in" class="ghost tiny" @click="showProof(single, r, 'in')">In</button>
@@ -242,12 +236,9 @@ watch([range, selected, siteId], load, { deep: true })
 .gridtable td.yes { background: #14532d; color: #86efac; }
 .gridtable td.no { background: #3b1219; }
 .gridtable td.leave { background: #1e3a8a; color: #bfdbfe; }
-.gridtable td.hol { background: #4a3a0b; color: #fde68a; }
-.gridtable td.off { background: #0b1d1f; }
 .legend { font-size: 12px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; }
 .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 3px; vertical-align: middle; }
 .legend i.yes { background: #14532d; } .legend i.no { background: #3b1219; } .legend i.leave { background: #1e3a8a; }
-.legend i.hol { background: #4a3a0b; } .legend i.off { background: #0b1d1f; border: 1px solid var(--line); }
 .sub { display: block; font-size: 11px; }
 .gridtable th.today { color: var(--acc); }
 .summary-wrap { overflow-x: auto; }

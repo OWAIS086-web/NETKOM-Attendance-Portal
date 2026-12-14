@@ -1,17 +1,21 @@
-"""What the WhatsApp bot needs beyond photos: its settings, reminders, leave requests.
+"""What the WhatsApp bot needs beyond photos: settings, reminders, leave and login requests.
 
-* Settings (HR, Sites & settings > WhatsApp bot): reminder times, the WhatsApp group(s) whose
+* Settings (HR, WhatsApp page): reminder times, the WhatsApp group(s) whose
   photos are recorded silently, and how long proof photos/videos are kept.
 * Outbox: messages the bot sends first. Each minute the bot asks GET /api/bot/outbox; due
-  check-in / check-out reminders and leave decisions are created here (once each, thanks to a
+  check-in / check-out reminders are created here (once each, thanks to a
   unique key) and the bot reports back what it sent.
-  - Check-in reminder: at the person's time (own, or the company default), on a work day that is
-    not a holiday or approved leave, if they have not checked in yet.
+  - Missed check-in reminders: at three or four times a day (reminder_times, e.g. 08:00 09:00
+    10:00 11:00) the bot reminds everyone whose check-in is still missing. They stop as soon as
+    a check-in is recorded (a reminder queued but not yet sent is dropped), and nobody with
+    leave asked for or approved that day is reminded. A person's own time replaces the rounds
+    before it; "off" stops them.
   - Check-out reminder: at the person's check-out time, if they checked in and have not checked out.
   A reminder is only sent within window_min minutes of its time (so a bot that was offline does
   not send yesterday's reminders).
-* Employees can set their own reminder times and ask for leave from the chat; leave asked for
-  on WhatsApp is "pending" until HR approves it.
+* Employees can set their own reminder times from the chat, ask for leave (pending until HR
+  decides) and report a forgotten login (HelpRequest, approved by the HR Manager first). HR
+  decides on the WhatsApp page; the employee is told on WhatsApp.
 """
 import re
 from datetime import date, datetime, time, timedelta
@@ -22,14 +26,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import rules
-from .db import LEAVE_KINDS, AppSetting, Attendance, BotMessage, Leave, Person, get_db
+from .db import AppSetting, Attendance, BotMessage, HelpRequest, Leave, Person, get_db
 from .security import current_hr, hr_or_device
-from .worktime import MIN_CHECKOUT_GAP_MIN, Calendar, ShiftRule, work_day
+from .worktime import MIN_CHECKOUT_GAP_MIN
 
 KEY = "whatsapp_bot"
 DEFAULTS = {
     "reminders": True,
-    "check_in": "08:00",
+    "reminder_times": ["08:00", "09:00", "10:00", "11:00"],   # missed check-in rounds
+    "app_name": "ConnectsPlus",    # the attendance app employees check in on first (the bot is the backup)
     "check_out": "17:00",
     "window_min": 180,
     "contact_days": 30,            # remind only people who wrote to the bot in the last N days
@@ -46,7 +51,13 @@ router = APIRouter(prefix="/api/bot", tags=["whatsapp bot"])
 
 def settings(db: Session) -> dict:
     row = db.get(AppSetting, KEY)
-    return {**DEFAULTS, **(row.value if row and row.value else {})}
+    cfg = {**DEFAULTS, **(row.value if row and row.value else {})}
+    if "reminder_times" not in (row.value if row and row.value else {}) and cfg.get("check_in"):
+        # settings saved before the rounds existed: the old single time becomes the first round
+        first = cfg["check_in"]
+        cfg["reminder_times"] = sorted({first, *[t for t in DEFAULTS["reminder_times"] if t > first]})[:4]
+    cfg["check_in"] = cfg["reminder_times"][0]
+    return cfg
 
 
 def parse_hhmm(value: str | None) -> time | None:
@@ -69,8 +80,10 @@ def clean_time(value: str | None) -> str | None:
 # ------------------------------------------------------------------ settings
 class SettingsIn(BaseModel):
     reminders: bool = True
-    check_in: str = "08:00"
+    reminder_times: list[str] = Field(default_factory=lambda: list(DEFAULTS["reminder_times"]),
+                                      min_length=1, max_length=4)
     check_out: str = "17:00"
+    app_name: str = Field("ConnectsPlus", min_length=1, max_length=40)
     window_min: int = Field(180, ge=15, le=720)
     contact_days: int = Field(30, ge=0, le=365)
     groups: list[str] = Field(default_factory=list, max_length=10)
@@ -78,13 +91,24 @@ class SettingsIn(BaseModel):
     save_proofs: bool = True
     keep_days: int = Field(90, ge=1, le=3650)
 
-    @field_validator("check_in", "check_out")
+    @field_validator("check_out")
     @classmethod
     def hhmm(cls, v):
         t = parse_hhmm(v)
         if t is None:
             raise ValueError("time must be HH:MM")
         return t.strftime("%H:%M")
+
+    @field_validator("reminder_times")
+    @classmethod
+    def rounds(cls, v):
+        out = set()
+        for x in v:
+            t = parse_hhmm(x)
+            if t is None:
+                raise ValueError("reminder times must be HH:MM")
+            out.add(t.strftime("%H:%M"))
+        return sorted(out)
 
     @field_validator("groups")
     @classmethod
@@ -131,6 +155,30 @@ def _what(db: Session, person: Person, base: dict) -> str:
     return "video selfie" if rules.for_person(db, person, base)["proof"] == "video" else "photo"
 
 
+def rounds_for(person: Person, cfg: dict) -> list[time]:
+    """Missed check-in reminder times for a person today: the company rounds, or their own time
+    followed by the company rounds after it; [] when they switched reminders off."""
+    if person.remind_in == "off":
+        return []
+    company = sorted(t for t in (parse_hhmm(x) for x in cfg["reminder_times"]) if t)
+    own = parse_hhmm(person.remind_in)
+    return [own] + [t for t in company if t > own] if own else company
+
+
+def on_leave(db: Session, person_id: int, day: date) -> Leave | None:
+    """Leave asked for (pending) or approved that covers the day."""
+    return db.query(Leave).filter(Leave.person_id == person_id, Leave.start <= day, Leave.end >= day,
+                                  Leave.status != "rejected").first()
+
+
+def said_app_checkin(db: Session, person_id: int, day: date) -> bool:
+    """The employee told the bot they checked in on the attendance app that day."""
+    start = datetime.combine(day, time())
+    return db.query(HelpRequest.id).filter(HelpRequest.person_id == person_id, HelpRequest.kind == "app_checkin",
+                                           HelpRequest.created_at >= start,
+                                           HelpRequest.created_at < start + timedelta(days=1)).first() is not None
+
+
 def queue_reminders(db: Session, now: datetime | None = None) -> None:
     """Create the reminders that are due now (each once)."""
     cfg = settings(db)
@@ -141,41 +189,47 @@ def queue_reminders(db: Session, now: datetime | None = None) -> None:
     phones = _phones()
     if not phones:
         return
-    cal = Calendar(db, now.date() - timedelta(days=1), now.date())
     base = rules.defaults(db)
+    day = now.date()
     for person in db.query(Person).filter(Person.id.in_(list(phones))):
-        rule = ShiftRule.of(cal.shift_of(person))
-        day = work_day(now, rule)
-        if day in cal.holidays or cal.leave_on(person.id, day) or (rule is not None and not rule.is_workday(day)):
-            continue
         rec = db.query(Attendance).filter_by(person_id=person.id, day=day).first()
         first = person.name.split()[0] if person.name else "there"
-        t_in = None if person.remind_in == "off" else parse_hhmm(person.remind_in or cfg["check_in"])
-        if t_in and rec is None:
-            at = datetime.combine(day, t_in)
-            if at <= now < at + window:
-                _queue(db, f"in:{person.id}:{day}", person.id,
-                       f"⏰ Good morning {first}! You have not checked in yet today.\n"
-                       f"Please send your *{_what(db, person, base)}* now to mark your attendance.\n\n"
-                       "_Reply *remind off* to stop reminders, or *remind 07:30 17:00* to change the times._")
+        times = rounds_for(person, cfg)
+        if rec is None and times and not on_leave(db, person.id, day) and not said_app_checkin(db, person.id, day):
+            for i, t in enumerate(times):
+                at = datetime.combine(day, t)
+                until = datetime.combine(day, times[i + 1]) if i + 1 < len(times) else at + window
+                if not at <= now < min(until, at + window):
+                    continue
+                app = cfg["app_name"]
+                if i == 0:
+                    text = f"⏰ Hi {first}, your check-in for today is missing. Please check in on *{app}*."
+                else:
+                    text = (f"⏰ Reminder {i + 1} of {len(times)}: {first}, your check-in for today is still missing. "
+                            f"Please check in on *{app}*, otherwise today counts as absent.")
+                _queue(db, f"in:{person.id}:{day}:{t.strftime('%H%M')}", person.id,
+                       text + f"\n\n_Problem with the app or phone? Tell me, and you can check in here with a "
+                              f"{_what(db, person, base)}. Already checked in on {app}, or on leave? Just tell me._")
         t_out = None if person.remind_out == "off" else parse_hhmm(person.remind_out or cfg["check_out"])
         if t_out and rec is not None and rec.check_out is None:
             at = datetime.combine(day, t_out)
-            if rule is not None and rule.overnight and t_out < rule.start:
-                at += timedelta(days=1)
             if at <= now < at + window and now - rec.check_in >= timedelta(minutes=MIN_CHECKOUT_GAP_MIN):
                 _queue(db, f"out:{person.id}:{day}", person.id,
                        f"⏰ {first}, don't forget to *check out*: send your {_what(db, person, base)} again "
                        "before you leave.")
 
 
-def leave_decided(db: Session, lv: Leave) -> None:
-    person = db.get(Person, lv.person_id)
-    first = person.name.split()[0] if person and person.name else "there"
-    when = lv.start.strftime("%d %b") + ("" if lv.end == lv.start else f" – {lv.end.strftime('%d %b')}")
-    text = (f"✅ {first}, your {lv.kind} leave for {when} was *approved*." if lv.status == "approved" else
-            f"❌ {first}, your {lv.kind} leave request for {when} was *not approved*. Please contact HR.")
-    _queue(db, f"leave:{lv.id}:{lv.status}", lv.person_id, text)
+def _checked_in_since(db: Session, key: str) -> bool:
+    """A queued "in:<person>:<day>:..." reminder whose check-in has been recorded since."""
+    parts = key.split(":")
+    if parts[0] != "in" or len(parts) < 3:
+        return False
+    try:
+        pid, day = int(parts[1]), date.fromisoformat(parts[2])
+    except ValueError:
+        return False
+    return (db.query(Attendance.id).filter_by(person_id=pid, day=day).first() is not None
+            or said_app_checkin(db, pid, day))
 
 
 @router.get("/outbox")
@@ -191,6 +245,9 @@ def outbox(db: Session = Depends(get_db), _=Depends(hr_or_device)):
         too_old = now - m.created_at > (timedelta(minutes=int(cfg["window_min"])) if reminder else NOTICE_MAX_AGE)
         if too_old or m.person_id not in phones:
             m.sent_at, m.result = now, "expired"
+            continue
+        if _checked_in_since(db, m.key):      # checked in meanwhile: the reminder is not needed
+            m.sent_at, m.result = now, "cancelled"
             continue
         out.append({"id": m.id, "person_id": m.person_id, "phone": phones[m.person_id], "text": m.text})
     db.commit()
@@ -274,23 +331,29 @@ def set_reminders(person_id: int, body: ReminderIn, db: Session = Depends(get_db
     person.remind_in, person.remind_out = clean_time(body.check_in), clean_time(body.check_out)
     db.commit()
     cfg = settings(db)
+    return _reminder_json(person, cfg)
+
+
+def _reminder_json(person: Person, cfg: dict) -> dict:
     return {"check_in": person.remind_in or cfg["check_in"], "check_out": person.remind_out or cfg["check_out"],
+            "rounds": [t.strftime("%H:%M") for t in rounds_for(person, cfg)],
             "own": [person.remind_in, person.remind_out], "enabled": cfg["reminders"]}
 
 
 @router.get("/reminders/{person_id}")
 def get_reminders(person_id: int, db: Session = Depends(get_db), _=Depends(hr_or_device)):
-    person = _person(db, person_id)
-    cfg = settings(db)
-    return {"check_in": person.remind_in or cfg["check_in"], "check_out": person.remind_out or cfg["check_out"],
-            "own": [person.remind_in, person.remind_out], "enabled": cfg["reminders"]}
+    return _reminder_json(_person(db, person_id), settings(db))
+
+
+# ------------------------------------------------------------------ requests from the chat
+LEAVE_KINDS = ("annual", "sick", "casual", "unpaid", "other")
 
 
 class LeaveRequestIn(BaseModel):
     person_id: int
     start: date
     end: date
-    kind: str = "annual"
+    kind: str = "other"
     note: str | None = Field(None, max_length=200)
 
     @field_validator("kind")
@@ -299,12 +362,134 @@ class LeaveRequestIn(BaseModel):
         return kind if kind in LEAVE_KINDS else "other"
 
 
+def leave_json(lv: Leave, name: str | None) -> dict:
+    return {"id": lv.id, "person_id": lv.person_id, "name": name, "start": lv.start.isoformat(),
+            "end": lv.end.isoformat(), "days": (lv.end - lv.start).days + 1, "kind": lv.kind, "note": lv.note,
+            "status": lv.status or "approved"}
+
+
 @router.post("/leave")
 def request_leave(body: LeaveRequestIn, db: Session = Depends(get_db), _=Depends(hr_or_device)):
-    """A leave request from WhatsApp: stored as pending until HR approves it."""
-    from .admin_api import add_leave, leave_json
+    """A leave request from WhatsApp: pending until HR approves it on the WhatsApp page."""
     person = _person(db, body.person_id)
-    if body.start < date.today() - timedelta(days=7):
-        raise HTTPException(400, "Leave can be requested at most 7 days back")
-    lv = add_leave(db, person, body.start, body.end, body.kind, body.note, status="pending", source="whatsapp")
-    return leave_json(lv, {person.id: person.name})
+    if body.end < body.start:
+        raise HTTPException(400, "The leave ends before it starts")
+    if body.start < date.today() - timedelta(days=7) or (body.end - body.start).days > 60:
+        raise HTTPException(400, "Leave can start at most 7 days back and last at most 60 days")
+    overlap = db.query(Leave).filter(Leave.person_id == person.id, Leave.start <= body.end, Leave.end >= body.start,
+                                     Leave.status != "rejected").first()
+    if overlap:
+        raise HTTPException(409, f"You already asked for leave from {overlap.start:%d %b} to {overlap.end:%d %b}")
+    lv = Leave(person_id=person.id, start=body.start, end=body.end, kind=body.kind, note=body.note,
+               status="pending", source="whatsapp")
+    db.add(lv)
+    db.commit()
+    return leave_json(lv, person.name)
+
+
+class HelpIn(BaseModel):
+    person_id: int
+    kind: str = Field("login", pattern=r"^(login|problem|app_checkin)$")
+    note: str | None = Field(None, max_length=300)
+
+
+def help_json(h: HelpRequest, name: str | None) -> dict:
+    return {"id": h.id, "person_id": h.person_id, "name": name, "kind": h.kind, "note": h.note, "status": h.status,
+            "created_at": h.created_at.isoformat(timespec="seconds"),
+            "decided_at": h.decided_at.isoformat(timespec="seconds") if h.decided_at else None}
+
+
+@router.post("/help")
+def request_help(body: HelpIn, db: Session = Depends(get_db), _=Depends(hr_or_device)):
+    """From the chat: "login" (forgotten login, waits for the HR Manager's approval), "problem"
+    (an attendance problem the bot could not solve, for HR to look at) or "app_checkin" (the
+    employee says they checked in on the attendance app: that day's reminders stop; it is noted
+    for HR, not recorded as a verified check-in). One open login request per person, one
+    app_checkin per day; HR is emailed about login and problem requests when email is set up."""
+    person = _person(db, body.person_id)
+    if body.kind == "app_checkin":
+        if said_app_checkin(db, person.id, date.today()):
+            h = (db.query(HelpRequest).filter_by(person_id=person.id, kind="app_checkin")
+                 .order_by(HelpRequest.id.desc()).first())
+            return {**help_json(h, person.name), "already": True}
+        h = HelpRequest(person_id=person.id, kind="app_checkin", note=body.note, status="noted")
+        db.add(h)
+        db.commit()
+        return {**help_json(h, person.name), "already": False}
+    open_ = db.query(HelpRequest).filter_by(person_id=person.id, kind=body.kind, status="pending").first()
+    if open_ and body.kind == "login":
+        return {**help_json(open_, person.name), "already": True}
+    h = HelpRequest(person_id=person.id, kind=body.kind, note=body.note)
+    db.add(h)
+    db.commit()
+    from . import alerts
+    if alerts.configured():
+        login = body.kind == "login"
+        what = "says they forgot their login." if login else f"reports an attendance problem: {body.note or ''}"
+        try:
+            alerts.send_email(f"[NETKOM] {'Login recovery request' if login else 'Attendance problem'}: {person.name}",
+                              f"{person.name} ({person.employee_code or 'no code'}) {what}\n"
+                              "See it in the portal: WhatsApp page > Requests from WhatsApp.")
+        except Exception:   # noqa: BLE001 - the request is stored; the email is only a heads-up
+            pass
+    return {**help_json(h, person.name), "already": False}
+
+
+@router.get("/requests")
+def list_requests(db: Session = Depends(get_db), _=Depends(current_hr)):
+    """For HR: leave and login requests from WhatsApp (open ones, and the last 30 days)."""
+    since = date.today() - timedelta(days=30)
+    names = dict(db.query(Person.id, Person.name))
+    leaves = (db.query(Leave).filter(Leave.source == "whatsapp", (Leave.status == "pending") | (Leave.end >= since))
+              .order_by(Leave.start.desc()).limit(300))
+    helps = (db.query(HelpRequest).filter((HelpRequest.status == "pending") |
+                                          (HelpRequest.created_at >= datetime.combine(since, time())))
+             .order_by(HelpRequest.created_at.desc()).limit(300))
+    return {"leave": [leave_json(lv, names.get(lv.person_id)) for lv in leaves],
+            "help": [help_json(h, names.get(h.person_id)) for h in helps]}
+
+
+class DecisionIn(BaseModel):
+    approve: bool
+
+
+def _first(db: Session, pid: int) -> str:
+    p = db.get(Person, pid)
+    return p.name.split()[0] if p and p.name else "there"
+
+
+@router.put("/requests/leave/{lid}")
+def decide_leave(lid: int, body: DecisionIn, db: Session = Depends(get_db), _=Depends(current_hr)):
+    lv = db.get(Leave, lid)
+    if lv is None:
+        raise HTTPException(404, "Not found")
+    lv.status = "approved" if body.approve else "rejected"
+    db.commit()
+    when = lv.start.strftime("%d %b") + ("" if lv.end == lv.start else f" – {lv.end.strftime('%d %b')}")
+    first = _first(db, lv.person_id)
+    _queue(db, f"leave:{lv.id}:{lv.status}", lv.person_id,
+           f"✅ {first}, your leave for {when} was *approved*." if body.approve else
+           f"❌ {first}, your leave request for {when} was *not approved*, so the day counts as absent "
+           "unless you check in. Please contact HR if you have questions.")
+    return leave_json(lv, None)
+
+
+@router.put("/requests/help/{hid}")
+def decide_help(hid: int, body: DecisionIn, db: Session = Depends(get_db), _=Depends(current_hr)):
+    h = db.get(HelpRequest, hid)
+    if h is None:
+        raise HTTPException(404, "Not found")
+    if h.kind == "app_checkin":
+        raise HTTPException(400, "Nothing to decide: this is only a note")
+    h.status, h.decided_at = ("approved" if body.approve else "rejected"), datetime.now()
+    db.commit()
+    first = _first(db, h.person_id)
+    if h.kind == "problem":
+        text = (f"✅ {first}, HR has looked into your attendance problem and resolved it." if body.approve else
+                f"ℹ️ {first}, HR has looked into your attendance problem. Please speak to HR for details.")
+    else:
+        text = (f"✅ {first}, the HR Manager approved your login recovery. HR will contact you with your login details."
+                if body.approve else
+                f"❌ {first}, your login recovery request was not approved. Please speak to the HR Manager.")
+    _queue(db, f"help:{h.id}:{h.status}", h.person_id, text)
+    return help_json(h, None)

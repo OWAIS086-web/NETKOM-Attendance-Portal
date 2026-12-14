@@ -69,6 +69,21 @@ def _drop_duplicates(people, face_of):
     return [people[i] for i in keep], {new_index[p]: f for p, f in face_of.items()}
 
 
+def identify(img, db: Session) -> dict:
+    """Faces only (who is in the image), without the PPE check: about 0.3 s instead of ~7 s.
+    Same "faces" entries as analyze(), "people" left empty."""
+    H, W = img.shape[:2]
+    found = faces.detect(img)
+    ids = faces.identify_many(db, [faces.embed(img, f) for f in found])
+    out = []
+    for fi, f in enumerate(found):
+        pid, name, score = ids[fi]
+        out.append({"face": [float(f[0]), float(f[1]), float(f[0] + f[2]), float(f[1] + f[3])],
+                    "person_id": pid, "name": name or "Unknown", "known": pid is not None,
+                    "score": round(score, 3), "person": None})
+    return {"width": W, "height": H, "faces": out, "people": []}
+
+
 def analyze(img, db: Session):
     H, W = img.shape[:2]
     found = faces.detect(img)

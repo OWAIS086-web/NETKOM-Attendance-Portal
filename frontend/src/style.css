@@ -32,4 +32,4 @@ table { border-collapse:collapse; width:100%; font-size:14px; }
 th, td { border-bottom:1px solid var(--line); padding:7px 8px; text-align:left; }
 th { color: var(--muted); font-weight: 600; }
 .badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
-.badge.ok { background:#14532d; color:#86efac; } .badge.bad { background:#4c0519; color:#fda4af; } .badge.info { background:#134e4a; color:#99f6e4; }
+.badge.ok { background:#14532d; color:#86efac; } .badge.bad { background:#4c0519; color:#fda4af; } .badge.info { background:#134e4a; color:#99f6e4; } .badge.warn { background:#451a03; color:#fcd34d; }

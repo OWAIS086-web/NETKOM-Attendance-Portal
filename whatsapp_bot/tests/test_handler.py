@@ -131,9 +131,18 @@ def text_msg(handler, text, phone="923001234567", **kw):
 
 def test_greeting_uses_registered_name_and_asks_for_selfie(handler):
     assert handler.handle_text(text_msg(handler, "Hi")) == "greeted"
-    assert "Ali" in handler.replies[0] and "selfie" in handler.replies[0]
+    assert "Ali" in handler.replies[0] and "How are you" in handler.replies[0] and "2️⃣ Problem in attendance" in handler.replies[0]
+    assert handler.handle_text(text_msg(handler, "salam")) == "greeted" and "Wa Alaikum Assalam" in handler.replies[-1]
+    assert handler.handle_text(text_msg(handler, "I am fine")) == "small_talk" and "1️⃣" in handler.replies[-1]
+    assert handler.handle_text(text_msg(handler, "how are you?")) == "small_talk"
+    assert handler.handle_text(text_msg(handler, "2")) == "problem_asked"            # problem in attendance
+    assert "tell me your problem" in handler.replies[-1]
+    assert handler.handle_text(text_msg(handler, "the app keeps crashing")) == "problem_crash"
+    assert "Clear cache" in handler.replies[-1] and "check in here on WhatsApp" in handler.replies[-1]
+    assert "selfie" in handler.replies[-1]
     assert handler.handle_text(text_msg(handler, "attendance")) == "prompted"
-    assert handler.handle_text(text_msg(handler, "blah blah")) == "hint"
+    assert handler.handle_text(text_msg(handler, "blah blah")) == "clarify"       # one follow-up question
+    assert handler.handle_text(text_msg(handler, "qwerty zxcv")) == "unclear"      # ... and no loop
 
 
 def test_text_from_unregistered_number(handler, cfg):

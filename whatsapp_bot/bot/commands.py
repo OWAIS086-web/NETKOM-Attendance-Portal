@@ -1,8 +1,11 @@
-"""Chat commands: leave requests and reminder times. Pure parsing, easy to test.
+"""Chat parsing: leave dates and reminder times. Pure parsing, easy to test.
 
-  leave 15/12 sick fever                 one day
-  leave 15-12 to 17-12 annual family     a range (to / till / until / - between the dates)
-  leave tomorrow  |  leave today
+Leave dates may be written freely ("I am sick today", "15/12 to 17/12 family function",
+"aaj chutti", "kal se 3 din"):
+  15/12 sick fever                 one day
+  15-12 to 17-12 annual family     a range (to / till / until / - between the dates)
+  today | tomorrow | aaj | kal     (kal = tomorrow)
+  for 3 days / 3 din               a range starting on the date found (default today)
   remind 07:30 17:00   remind in 7:30   remind out 5pm   remind off   remind on   remind
 """
 from __future__ import annotations
@@ -12,19 +15,21 @@ from datetime import date, timedelta
 
 LEAVE_KINDS = ("annual", "sick", "casual", "unpaid", "other")
 KIND_WORDS = {"annual": "annual", "vacation": "annual", "holiday": "annual", "sick": "sick", "ill": "sick",
-              "medical": "sick", "casual": "casual", "unpaid": "unpaid", "emergency": "other", "other": "other"}
+              "medical": "sick", "fever": "sick", "bimar": "sick", "beemar": "sick", "bukhar": "sick",
+              "hospital": "sick", "doctor": "sick", "casual": "casual", "unpaid": "unpaid",
+              "emergency": "other", "other": "other", "family": "casual", "shadi": "casual", "wedding": "casual",
+              "funeral": "other", "personal": "casual"}
 MONTHS = {m: i + 1 for i, m in enumerate(
     ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"))}
 
-LEAVE_HELP = ("📝 To ask for leave, write for example:\n"
-              "• *leave 15/12 sick*\n• *leave 20/12 to 24/12 annual family visit*\n• *leave tomorrow casual*\n"
-              "Types: annual, sick, casual, unpaid, other.")
+LEAVE_HELP = ("📝 Send the date(s) and the reason, for example:\n"
+              "• *today sick*\n• *20/12 to 24/12 family visit*\n• *tomorrow for 2 days*")
 REMIND_HELP = ("⏰ Reminder commands:\n• *remind 07:30 17:00* (check-in and check-out times)\n"
                "• *remind in 07:30* or *remind out 17:30*\n• *remind off* to stop, *remind on* for the company times\n"
                "• *remind* to see your times")
 
 _DATE = re.compile(
-    r"\b(today|tomorrow|tmrw|"
+    r"\b(today|tomorrow|tmrw|aaj|kal|"
     r"(\d{4})-(\d{1,2})-(\d{1,2})|"
     r"(\d{1,2})[/\-.](\d{1,2})(?:[/\-.](\d{2,4}))?|"
     r"(\d{1,2})\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*(?:\s+(\d{4}))?)\b", re.I)
@@ -42,9 +47,9 @@ def _make(y: int | None, m: int, d: int, today: date) -> date | None:
 
 def _to_date(mt: re.Match, today: date) -> date | None:
     word = mt.group(1).lower()
-    if word == "today":
+    if word in ("today", "aaj"):
         return today
-    if word in ("tomorrow", "tmrw"):
+    if word in ("tomorrow", "tmrw", "kal"):
         return today + timedelta(days=1)
     if mt.group(2):
         return _make(int(mt.group(2)), int(mt.group(3)), int(mt.group(4)), today)
@@ -54,16 +59,23 @@ def _to_date(mt: re.Match, today: date) -> date | None:
                  int(mt.group(8)), today)
 
 
+_DAYS = re.compile(r"\b(\d{1,2})\s*(days?|din)\b", re.I)
+
+
 def parse_leave(text: str, today: date) -> dict | str:
     """{"start", "end", "kind", "note"} or an error message for the employee."""
     body = re.sub(r"^\s*(leave|chutti|chhutti)\b", "", text.strip(), flags=re.I)
     found = list(_DATE.finditer(body))
-    if not found:
+    span = _DAYS.search(body)
+    if not found and not span:
         return "❓ I could not find the date.\n\n" + LEAVE_HELP
-    dates = [_to_date(m, today) for m in found[:2]]
+    dates = [_to_date(m, today) for m in found[:2]] or [today]
     if any(d is None for d in dates):
         return "❓ That date does not exist. Please check it.\n\n" + LEAVE_HELP
     start, end = dates[0], dates[-1]
+    if span and len(found) < 2 and 1 <= int(span.group(1)) <= 60:
+        end = start + timedelta(days=int(span.group(1)) - 1)
+        body = body[:span.start()] + " " + body[span.end():]
     if end < start:
         return "❓ The leave ends before it starts. Please check the dates."
     if (end - start).days > 60:
@@ -72,14 +84,16 @@ def parse_leave(text: str, today: date) -> dict | str:
     for m in reversed(found[:2]):
         rest = rest[:m.start()] + " " + rest[m.end():]
     words = rest.split()
-    kind = "annual"
+    kind = "other"
     for w in words:
         k = KIND_WORDS.get(re.sub(r"\W", "", w.lower()))
         if k:
             kind = k
             words.remove(w)
             break
-    note = " ".join(w for w in words if w.lower() not in ("to", "till", "until", "from", "-", "leave", "for"))
+    filler = ("to", "till", "until", "from", "-", "leave", "for", "i", "am", "on", "se", "tak", "hai", "hoon", "me",
+              "chutti", "chhutti", "off", "need", "want", "please", "pls", "a", "the", "will", "be", "my")
+    note = " ".join(w for w in words if w.lower().strip(".,!") not in filler)
     return {"start": start, "end": end, "kind": kind, "note": note[:200] or None}
 
 

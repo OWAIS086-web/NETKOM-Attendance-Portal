@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
+import random
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from neonize.client import NewClient
 from neonize.utils.enum import ChatPresence, ChatPresenceMedia, ReceiptType
@@ -62,11 +65,21 @@ def resolve_sender_phone(client, source) -> str | None:
     return None
 
 
+TYPING_MIN_S, TYPING_MAX_S = 0.6, 1.6
+
+
 def _helpers(client: NewClient, ev: MessageEv):
     """Reply (quoted, like a real chat), blue ticks and typing indicator."""
     src = ev.Info.MessageSource
 
     def reply(text: str) -> None:
+        # "typing..." for a moment first, like a person (longer text, a little longer; at most ~1.6 s)
+        try:
+            client.send_chat_presence(src.Chat, ChatPresence.CHAT_PRESENCE_COMPOSING,
+                                      ChatPresenceMedia.CHAT_PRESENCE_MEDIA_TEXT)
+            time.sleep(min(TYPING_MAX_S, TYPING_MIN_S + len(text) / 600) + random.uniform(0, 0.3))
+        except Exception:   # cosmetic
+            log.debug("typing indicator failed", exc_info=True)
         client.reply_message(text, ev)
 
     def read() -> None:
@@ -229,7 +242,9 @@ def to_incoming_text(client: NewClient, ev: MessageEv) -> IncomingText | None:
         sender_phone=None if src.IsGroup or src.IsFromMe else resolve_sender_phone(client, src),
         text=text, is_group=bool(src.IsGroup), from_me=bool(src.IsFromMe),
         reply=reply, read=read, typing=typing,
+        send_image=lambda data, caption: client.send_image(src.Chat, data, caption=caption),
     )
+
 
 def run(cfg: Config, handler: AttendanceHandler) -> None:
     client = NewClient(str(cfg.data_dir / "whatsapp_session"))
@@ -315,15 +330,31 @@ def run(cfg: Config, handler: AttendanceHandler) -> None:
         else:
             _paging.pop(key, None)
 
+    # WhatsApp delivers events one at a time: anything slow done right in an event handler holds
+    # up every later message. So the handlers only hand the work over and return at once:
+    #   chats   one thread, in order: text replies (fast; never wait behind photos)
+    #   media   one thread: photos / videos sent to the bot (face check, a few seconds each)
+    #   history one thread: re-reading today's group photos after a start or "Sync today"
+    chats = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chats")
+    media = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media")
+    history: queue.Queue = queue.Queue()
+
+    def history_worker():
+        while True:
+            c, data = history.get()
+            try:
+                for incoming in history_images(c, data, handler, more):
+                    with gate:
+                        status = handler.handle(incoming)
+                    log.info("history group photo %s: %s", incoming.msg_id[-6:], status)
+            except Exception:
+                log.exception("error while reading a history sync")
+
+    threading.Thread(target=history_worker, name="history", daemon=True).start()
+
     @client.event(HistorySyncEv)
     def _history(c, ev):
-        try:
-            for incoming in history_images(c, ev.Data, handler, more):
-                with gate:
-                    status = handler.handle(incoming)
-                log.info("history group photo %s: %s", incoming.msg_id[-6:], status)
-        except Exception:
-            log.exception("error while reading a history sync")
+        history.put((c, ev.Data))
 
     @client.event(MessageEv)
     def _message(c, ev):
@@ -332,6 +363,23 @@ def run(cfg: Config, handler: AttendanceHandler) -> None:
             if src.IsGroup:
                 handler.state.remember_group_msg(f"{src.Chat.User}@{src.Chat.Server}", ev.Info.ID,
                                                  _ts_seconds(ev.Info.Timestamp), bool(src.IsFromMe))
+            text = to_incoming_text(c, ev)
+            if text is not None:
+                chats.submit(_guard, handler.handle_text, text)
+                return
+        except Exception:
+            log.exception("error while handling WhatsApp event")
+            return
+        media.submit(_media, c, ev)
+
+    def _guard(fn, *args):
+        try:
+            fn(*args)
+        except Exception:
+            log.exception("error while handling WhatsApp event")
+
+    def _media(c, ev):
+        try:
             incoming = to_incoming(c, ev)
             if incoming is not None:
                 with gate:
@@ -341,10 +389,6 @@ def run(cfg: Config, handler: AttendanceHandler) -> None:
             if where is not None:
                 with gate:   # may process a kept video
                     handler.handle_location(where)
-                return
-            text = to_incoming_text(c, ev)
-            if text is not None:
-                handler.handle_text(text)
         except Exception:
             log.exception("error while handling WhatsApp event")
 

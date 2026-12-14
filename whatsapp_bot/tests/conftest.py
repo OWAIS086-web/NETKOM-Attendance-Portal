@@ -42,6 +42,7 @@ class FakeBackend:
         self.outbox = {"messages": [], "contact_days": 30}
         self.sent = []
         self.leaves = []
+        self.helps = []
         self.reminder = {"check_in": "08:00", "check_out": "17:00", "own": [None, None], "enabled": True}
         self.mark_fields = []
 
@@ -59,6 +60,10 @@ class FakeBackend:
             if path == "/api/bot/leave":
                 self.leaves.append(body)
                 return httpx.Response(200, json={"id": 1, **body, "status": "pending"})
+            if path == "/api/bot/help":
+                self.helps.append(body)
+                same = [h for h in self.helps if h.get("kind") == body.get("kind")]
+                return httpx.Response(200, json={"id": len(self.helps), **body, "status": "pending", "already": len(same) > 1})
             if path.startswith("/api/bot/reminders/"):
                 if request.method == "PUT":
                     self.reminder = {"check_in": body["check_in"] or "08:00", "check_out": body["check_out"] or "17:00",

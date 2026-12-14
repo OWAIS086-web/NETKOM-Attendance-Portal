@@ -24,8 +24,7 @@ function shift(n) {
 const isToday = computed(() => day.value === ymd(new Date()))
 const hhmm = (iso) => (iso || '').slice(11, 16)
 const match = (p) => p.name.toLowerCase().includes(search.value.toLowerCase())
-const absent = computed(() => (data.value?.not_seen || []).filter((p) => !p.leave && match(p)))
-const onLeave = computed(() => (data.value?.not_seen || []).filter((p) => p.leave && match(p)))
+const absent = computed(() => (data.value?.not_seen || []).filter((p) => match(p)))
 const ppeMissing = (ppe) => (ppe ? PPE_ITEMS.filter((i) => i.key in ppe && !ppe[i.key]).map((i) => i.label) : [])
 // "Sync today": the bot asks WhatsApp again for today's group photos (e.g. posted while it was off)
 const syncing = computed(() => !!data.value?.sync?.requested_at && !data.value?.sync?.done_at)
@@ -77,8 +76,7 @@ onBeforeUnmount(() => { clearInterval(timer); clearInterval(fast) })
     <div class="stats">
       <div class="panel stat ok"><b>{{ data.present.length }}</b><span>Present (from group photos)</span></div>
       <div class="panel stat"><b>{{ data.photos.length }}</b><span>Photos posted</span></div>
-      <div class="panel stat bad"><b>{{ data.not_seen.filter((p) => !p.leave).length }}</b><span>Not in any photo</span></div>
-      <div class="panel stat"><b>{{ data.not_seen.filter((p) => p.leave).length }}</b><span>On leave</span></div>
+      <div class="panel stat bad"><b>{{ data.not_seen.length }}</b><span>Not in any photo</span></div>
     </div>
 
     <div class="cols">
@@ -120,12 +118,8 @@ onBeforeUnmount(() => { clearInterval(timer); clearInterval(fast) })
         <div class="panel">
           <h3>Not in any group photo <span class="badge bad">{{ absent.length }}</span></h3>
           <div class="names">
-            <span v-for="p in absent" :key="p.person_id" class="chip" :title="p.site || ''">{{ p.name }}</span>
+            <span v-for="p in absent" :key="p.person_id" class="chip">{{ p.name }}</span>
           </div>
-          <template v-if="onLeave.length">
-            <h4>On leave</h4>
-            <div class="names"><span v-for="p in onLeave" :key="p.person_id" class="chip leave">{{ p.name }} · {{ p.leave }}</span></div>
-          </template>
           <p class="muted small">People may also have checked in another way (their own WhatsApp, the portal): see Attendance records.</p>
         </div>
       </div>
@@ -161,7 +155,6 @@ onBeforeUnmount(() => { clearInterval(timer); clearInterval(fast) })
 .search { width: 100%; margin-bottom: 8px; }
 .names { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
 .chip { padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; font-size: 13px; }
-.chip.leave { border-color: #1e3a8a; color: #bfdbfe; }
 .warn { color: var(--warn); }
 table { width: 100%; }
 button.tiny { padding: 4px 10px; font-size: 12px; }
