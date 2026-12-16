@@ -274,12 +274,15 @@ def run(cfg: Config, handler: AttendanceHandler) -> None:
         """Reminders and leave decisions: ask the portal every minute while connected."""
         def send(phone: str, text: str) -> None:
             client.send_message(build_jid(phone), text)
+
+        def send_image(phone: str, data: bytes, caption: str) -> None:
+            client.send_image(build_jid(phone), data, caption=caption)
         while True:
             time.sleep(OUTBOX_EVERY_S)
             if not online.is_set():
                 continue
             try:
-                handler.run_outbox(send)
+                handler.run_outbox(send, send_image)
             except Exception:
                 log.exception("outbox run failed")
             req = handler.sync_request
@@ -304,6 +307,30 @@ def run(cfg: Config, handler: AttendanceHandler) -> None:
         online.set()
         write_status(cfg.data_dir, "connected")
         (cfg.data_dir / "login_qr.png").unlink(missing_ok=True)
+        threading.Thread(target=set_name, name="profile-name", daemon=True).start()
+
+    def set_name():
+        """WhatsApp profile name = the bot name from the portal, photo = the logo (each only when it changed)."""
+        from .handler import LOGO
+        photo_mark = cfg.data_dir / "profile_photo.txt"
+        try:
+            stamp = f"{LOGO.stat().st_size}:{int(LOGO.stat().st_mtime)}"
+            if not (photo_mark.exists() and photo_mark.read_text(encoding="utf-8").strip() == stamp):
+                client.set_profile_photo(LOGO.read_bytes())
+                photo_mark.write_text(stamp, encoding="utf-8")
+                log.info("WhatsApp profile photo set to the logo")
+        except Exception as exc:   # noqa: BLE001
+            log.warning("could not set the WhatsApp profile photo: %s", exc)
+        mark = cfg.data_dir / "profile_name.txt"
+        try:
+            name = handler.bot_name()
+            if mark.exists() and mark.read_text(encoding="utf-8").strip() == name:
+                return
+            client.set_profile_name(name)
+            mark.write_text(name, encoding="utf-8")
+            log.info("WhatsApp profile name set to %r", name)
+        except Exception as exc:   # noqa: BLE001  (a name is nice to have, never stop the bot for it)
+            log.warning("could not set the WhatsApp profile name: %s", exc)
 
     @client.event(DisconnectedEv)
     def _disconnected(_c, _ev):

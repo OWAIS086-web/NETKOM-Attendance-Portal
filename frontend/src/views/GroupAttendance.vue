@@ -43,6 +43,25 @@ let fast = null
 let after = 0
 const ACTION = { check_in: 'checked in', already: 'already in', check_out: 'checked out' }
 
+// "Remove group": stop watching it and delete its photos from this page (optionally also its check-ins)
+const groupList = computed(() => {
+  const known = data.value?.known_groups || []
+  const extra = (data.value?.groups || []).filter((g) => !known.some((k) => k.name === g))
+  return [...known, ...extra.map((g) => ({ name: g, photos: 0, watched: true }))]
+})
+const removed = ref('')
+async function removeGroup(g) {
+  if (!confirm(`Remove the group "${g.name}"?\n\nThe bot stops reading it, and its ${g.photos} photo record(s) are deleted from this page.`)) return
+  const checkins = g.photos > 0 && confirm(`Also delete the check-ins that photos from "${g.name}" recorded?\n\n` +
+    'OK = delete them (only ones with no check-out yet). Cancel = keep the attendance records.')
+  error.value = ''
+  try {
+    const r = await api.del(`/api/group?name=${encodeURIComponent(g.name)}&checkins=${checkins}`)
+    removed.value = `Removed "${g.name}": ${r.photos} photo(s)` + (checkins ? `, ${r.checkins} check-in(s)` : '') + '.'
+    await load()
+  } catch (e) { error.value = e.message }
+}
+
 watch(day, load)
 onMounted(() => { load(); timer = setInterval(() => isToday.value && load(), 30000) })
 onBeforeUnmount(() => { clearInterval(timer); clearInterval(fast) })
@@ -70,6 +89,21 @@ onBeforeUnmount(() => { clearInterval(timer); clearInterval(fast) })
     <p class="muted small">Sync only reads: nothing is posted in the group. Use it if photos were posted while the bot was off or
       before the group was set up. Photos already counted are not counted twice.</p>
     <p v-if="error" class="err">{{ error }}</p>
+  </div>
+
+  <div v-if="groupList.length" class="panel">
+    <h3>Groups</h3>
+    <table>
+      <thead><tr><th>Group</th><th>Photos</th><th>Status</th><th></th></tr></thead>
+      <tbody><tr v-for="g in groupList" :key="g.name">
+        <td>{{ g.name }}</td><td>{{ g.photos }}</td>
+        <td><span :class="g.watched ? 'ok' : 'muted'">{{ g.watched ? 'Watched' : 'Not watched (old photos only)' }}</span></td>
+        <td><button class="ghost tiny" @click="removeGroup(g)">Remove</button></td>
+      </tr></tbody>
+    </table>
+    <p class="muted small">Remove a group you left or changed (e.g. after changing the bot's number): the bot stops reading it
+      and its photos disappear from this page. You choose whether the check-ins those photos made are kept.</p>
+    <span v-if="removed" class="ok">{{ removed }}</span>
   </div>
 
   <template v-if="data">

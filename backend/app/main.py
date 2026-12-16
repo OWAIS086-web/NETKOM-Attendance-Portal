@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 import cv2
 
-from . import admin_api, alerts, botapi, liveness, migrations, proofs, rules, training, whatsapp_ctl
+from . import admin_api, alerts, botapi, chats, connects, liveness, migrations, proofs, rules, training, whatsapp_ctl
 from .config import CORS_ORIGINS, DEFAULT_HR_PASSWORD, HR_PASSWORD, HR_USERNAME
 from .db import (Attendance, Embedding, GroupPhoto, Person, PersonPhoto, SessionLocal, User,
                  engine, get_db)
@@ -57,6 +57,7 @@ app.include_router(admin_api.router)
 app.include_router(alerts.router)
 app.include_router(training.router)
 app.include_router(botapi.router)
+app.include_router(chats.router)
 from . import bulk_register  # noqa: E402  (registered before /api/register for clarity)
 app.include_router(bulk_register.router)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"],
@@ -219,6 +220,7 @@ def attach_attendance(result: dict, db: Session, source: str, *, check_location=
     marked, rejected = [], []
     base = rules.defaults(db)
     stored: list[str | None] = []
+    phones: dict[int, str] = {}
 
     def proof_path():
         if proof is None or not botapi.settings(db)["save_proofs"]:
@@ -243,6 +245,9 @@ def attach_attendance(result: dict, db: Session, source: str, *, check_location=
                                   location=loc, liveness=liveness,
                                   when=when, allow_checkout=not checkin_only)
         if action in ("check_in", "check_out"):
+            if not phones:
+                phones.update(botapi._phones() or {0: ""})
+            connects.push(phones.get(person.id), action)      # keep ConnectsPlus in step (background)
             path = proof_path()
             if path:
                 setattr(rec, "proof_in" if action == "check_in" else "proof_out", path)
@@ -379,7 +384,37 @@ def group_day(day: date | None = None, db: Session = Depends(get_db), _=Depends(
         "not_seen": not_seen,
         "total_people": len(people),
         "sync": botapi.sync_state(db),
+        # every group with photos here (also ones no longer watched), for "Remove group"
+        "known_groups": [{"name": g, "photos": n, "watched": g in botapi.settings(db)["groups"]} for g, n in
+                         db.query(GroupPhoto.group_name, func.count(GroupPhoto.id)).filter(GroupPhoto.group_name.isnot(None))
+                         .group_by(GroupPhoto.group_name).order_by(GroupPhoto.group_name)],
     }
+
+
+@app.delete("/api/group")
+def remove_group(name: str, checkins: bool = False, db: Session = Depends(get_db), _=Depends(current_hr)):
+    """Remove a WhatsApp group: stop watching it and delete its photo records from the group page.
+    checkins=true also deletes the check-ins its photos made (only those with no check-out since)."""
+    from .db import AppSetting
+    row = db.get(AppSetting, botapi.KEY)
+    if row and row.value and name in (row.value.get("groups") or []):
+        row.value = {**row.value, "groups": [g for g in row.value["groups"] if g != name]}
+    photos = db.query(GroupPhoto).filter(GroupPhoto.group_name == name).all()
+    removed = 0
+    if checkins:
+        for ph in photos:
+            for e in ph.people or []:
+                if e.get("action") != "check_in":
+                    continue
+                rec = db.query(Attendance).filter_by(person_id=e["person_id"], day=ph.day).first()
+                if rec and rec.check_out is None and (rec.source or "").startswith("WA group") \
+                        and rec.check_in.isoformat(timespec="seconds") == (e.get("check_in") or "")[:19]:
+                    db.delete(rec)
+                    removed += 1
+    for ph in photos:
+        db.delete(ph)
+    db.commit()
+    return {"photos": len(photos), "checkins": removed, "groups": botapi.settings(db)["groups"]}
 
 
 @app.get("/api/group/photos/{photo_id}")

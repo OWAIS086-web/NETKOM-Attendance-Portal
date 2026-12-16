@@ -21,6 +21,7 @@ class StateStore:
             CREATE TABLE IF NOT EXISTS contacts(phone TEXT PRIMARY KEY, ts REAL);
             CREATE TABLE IF NOT EXISTS convo(phone TEXT PRIMARY KEY, topic TEXT, ts REAL,
                                              followups INTEGER DEFAULT 0, follow_ts REAL);
+            CREATE TABLE IF NOT EXISTS app_sent(key TEXT PRIMARY KEY, ts REAL);
             CREATE TABLE IF NOT EXISTS group_msgs(chat TEXT, id TEXT, ts REAL, from_me INTEGER,
                                                   PRIMARY KEY(chat, id));
             """
@@ -92,6 +93,15 @@ class StateStore:
         return (row[0], row[1]) if row and time.time() - row[2] <= max_age_s else None
 
     # ---- when an employee last wrote to the bot (reminders go only to recent contacts)
+    def app_sent(self, key: str) -> bool:
+        """A ConnectsPlus reminder (key "<day>:<round>:<phone>") was sent already."""
+        with self._lock:
+            return self._db.execute("SELECT 1 FROM app_sent WHERE key=?", (key,)).fetchone() is not None
+
+    def mark_app_sent(self, key: str, ts: float | None = None) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO app_sent VALUES(?,?)", (key, ts or time.time()))
+
     def touch(self, phone: str, ts: float | None = None) -> None:
         if phone:
             with self._lock:
@@ -122,6 +132,7 @@ class StateStore:
             self._db.execute("DELETE FROM messages WHERE ts<?", (cutoff,))
             self._db.execute("DELETE FROM images WHERE ts<?", (cutoff,))
             self._db.execute("DELETE FROM group_msgs WHERE ts<?", (cutoff,))
+            self._db.execute("DELETE FROM app_sent WHERE ts<?", (cutoff,))
             self._db.execute("DELETE FROM convo WHERE ts<?", (time.time() - 7 * 86400,))
 
     # ---- what the bot is waiting for in a chat (e.g. the dates of a leave request)

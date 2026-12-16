@@ -13,6 +13,11 @@
   - Check-out reminder: at the person's check-out time, if they checked in and have not checked out.
   A reminder is only sent within window_min minutes of its time (so a bot that was offline does
   not send yesterday's reminders).
+  - ConnectsPlus (connects.py): nobody ConnectsPlus lists as checked in today ("pending checkout",
+    matched by phone) gets a check-in reminder, and a queued one is dropped once it does; they get the
+    check-out reminder (check out on the app) instead. Someone in neither ConnectsPlus list (not on
+    ConnectsPlus, another phone number, or already checked out) is reminded from this portal's records. If ConnectsPlus cannot be
+    reached, the reminders work from this portal's own records as before.
 * Employees can set their own reminder times from the chat, ask for leave (pending until HR
   decides) and report a forgotten login (HelpRequest, approved by the HR Manager first). HR
   decides on the WhatsApp page; the employee is told on WhatsApp.
@@ -25,7 +30,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import rules
+from . import connects, rules
 from .db import AppSetting, Attendance, BotMessage, HelpRequest, Leave, Person, get_db
 from .security import current_hr, hr_or_device
 from .worktime import MIN_CHECKOUT_GAP_MIN
@@ -34,10 +39,13 @@ KEY = "whatsapp_bot"
 DEFAULTS = {
     "reminders": True,
     "reminder_times": ["08:00", "09:00", "10:00", "11:00"],   # missed check-in rounds
+    "bot_name": "Rehnuma",         # the bot's name in its greetings and its WhatsApp profile name
     "app_name": "ConnectsPlus",    # the attendance app employees check in on first (the bot is the backup)
     "check_out": "17:00",
     "window_min": 180,
     "contact_days": 30,            # remind only people who wrote to the bot in the last N days
+    "app_reminders": True,         # the bot also reminds everyone ConnectsPlus lists as not checked in
+    "app_reminder_rounds": 1,      # ... at the first N reminder_times (they never wrote to the bot: ban risk)
     "groups": ["UAE NETKOM HSE PROGRAM"],
     "group_attendance": True,
     "save_proofs": True,
@@ -84,8 +92,11 @@ class SettingsIn(BaseModel):
                                       min_length=1, max_length=4)
     check_out: str = "17:00"
     app_name: str = Field("ConnectsPlus", min_length=1, max_length=40)
+    bot_name: str = Field("Rehnuma", min_length=1, max_length=25)
     window_min: int = Field(180, ge=15, le=720)
     contact_days: int = Field(30, ge=0, le=365)
+    app_reminders: bool = True
+    app_reminder_rounds: int = Field(1, ge=1, le=4)
     groups: list[str] = Field(default_factory=list, max_length=10)
     group_attendance: bool = True
     save_proofs: bool = True
@@ -191,11 +202,14 @@ def queue_reminders(db: Session, now: datetime | None = None) -> None:
         return
     base = rules.defaults(db)
     day = now.date()
+    app_data = connects.fetch() if day == date.today() else None    # ConnectsPlus only knows today
     for person in db.query(Person).filter(Person.id.in_(list(phones))):
         rec = db.query(Attendance).filter_by(person_id=person.id, day=day).first()
         first = person.name.split()[0] if person.name else "there"
         times = rounds_for(person, cfg)
-        if rec is None and times and not on_leave(db, person.id, day) and not said_app_checkin(db, person.id, day):
+        on_app = connects.status(phones[person.id], app_data)
+        if (rec is None and times and on_app != connects.PENDING_CHECKOUT and not on_leave(db, person.id, day)
+                and not said_app_checkin(db, person.id, day)):
             for i, t in enumerate(times):
                 at = datetime.combine(day, t)
                 until = datetime.combine(day, times[i + 1]) if i + 1 < len(times) else at + window
@@ -217,10 +231,16 @@ def queue_reminders(db: Session, now: datetime | None = None) -> None:
                 _queue(db, f"out:{person.id}:{day}", person.id,
                        f"⏰ {first}, don't forget to *check out*: send your {_what(db, person, base)} again "
                        "before you leave.")
+        elif t_out and rec is None and on_app == connects.PENDING_CHECKOUT:     # checked in on ConnectsPlus
+            at = datetime.combine(day, t_out)
+            if at <= now < at + window:
+                _queue(db, f"out:{person.id}:{day}", person.id,
+                       f"⏰ {first}, don't forget to *check out* on *{cfg['app_name']}* before you leave.")
 
 
-def _checked_in_since(db: Session, key: str) -> bool:
-    """A queued "in:<person>:<day>:..." reminder whose check-in has been recorded since."""
+def _checked_in_since(db: Session, key: str, phones: dict | None = None, app_data: dict | None = None) -> bool:
+    """A queued "in:<person>:<day>:..." reminder whose check-in has been recorded since (here, or on
+    ConnectsPlus for today)."""
     parts = key.split(":")
     if parts[0] != "in" or len(parts) < 3:
         return False
@@ -228,8 +248,11 @@ def _checked_in_since(db: Session, key: str) -> bool:
         pid, day = int(parts[1]), date.fromisoformat(parts[2])
     except ValueError:
         return False
-    return (db.query(Attendance.id).filter_by(person_id=pid, day=day).first() is not None
-            or said_app_checkin(db, pid, day))
+    if (db.query(Attendance.id).filter_by(person_id=pid, day=day).first() is not None
+            or said_app_checkin(db, pid, day)):
+        return True
+    app = connects.status((phones or {}).get(pid), app_data) if app_data is not None and day == date.today() else None
+    return app == connects.PENDING_CHECKOUT
 
 
 @router.get("/outbox")
@@ -239,6 +262,7 @@ def outbox(db: Session = Depends(get_db), _=Depends(hr_or_device)):
     cfg = settings(db)
     now = datetime.now()
     phones = _phones()
+    app_data = connects.fetch()
     out = []
     for m in db.query(BotMessage).filter(BotMessage.sent_at.is_(None)).order_by(BotMessage.id):
         reminder = m.key.startswith(("in:", "out:"))
@@ -246,7 +270,7 @@ def outbox(db: Session = Depends(get_db), _=Depends(hr_or_device)):
         if too_old or m.person_id not in phones:
             m.sent_at, m.result = now, "expired"
             continue
-        if _checked_in_since(db, m.key):      # checked in meanwhile: the reminder is not needed
+        if _checked_in_since(db, m.key, phones, app_data):      # checked in meanwhile: the reminder is not needed
             m.sent_at, m.result = now, "cancelled"
             continue
         out.append({"id": m.id, "person_id": m.person_id, "phone": phones[m.person_id], "text": m.text})
@@ -254,6 +278,14 @@ def outbox(db: Session = Depends(get_db), _=Depends(hr_or_device)):
     sync = sync_state(db)
     return {"messages": out, "contact_days": cfg["contact_days"],
             "sync_request": sync["requested_at"] if sync["requested_at"] and not sync["done_at"] else None}
+
+
+@router.get("/app-status/{person_id}")
+def app_status(person_id: int, _=Depends(hr_or_device)):
+    """Today's attendance on ConnectsPlus for a person (matched by their WhatsApp phone):
+    {"state": not_marked | pending_checkout | not_listed | unknown}."""
+    st = connects.status(_phones().get(person_id))
+    return {"state": st or "unknown"}
 
 
 # ------------------------------------------------------------------ "Sync today" on the group page

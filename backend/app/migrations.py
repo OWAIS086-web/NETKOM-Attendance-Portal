@@ -58,12 +58,18 @@ def _bot_features(conn: Connection) -> None:
     add_column(conn, "leaves", "source", "VARCHAR(20)")
 
 
+def _chat_media(conn: Connection) -> None:
+    # chat_messages comes from create_all (a database made before this step has it without media).
+    add_column(conn, "chat_messages", "media", "VARCHAR(120)")
+
+
 MIGRATIONS = [
     (1, "baseline: schema of December 2026 (people, embeddings, attendance, users, login_failures)",
      lambda conn: None),
     (2, "sites, shifts, check-out, location and liveness columns", _sites_shifts_checkout),
     (3, "per-site proof (video/photo) and required PPE", _site_rules),
     (4, "proof photos/videos, reminder times, leave requests", _bot_features),
+    (5, "photos and videos on the Chats page", _chat_media),
 ]
 
 

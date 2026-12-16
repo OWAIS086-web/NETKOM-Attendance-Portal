@@ -40,7 +40,8 @@ def main() -> int:
     state = StateStore(cfg.state_db)
     state.purge()
     api = AttendanceApi(cfg.api_base_url, cfg.api_key, cfg.api_timeout, cfg.api_retries)
-    handler = AttendanceHandler(cfg, employees, api, state)
+    from .chatlog import ChatLog
+    handler = AttendanceHandler(cfg, employees, api, state, chatlog=ChatLog(api.save_chat, api.save_chat_media))
     from .wa_adapter import run  # imported late so tests do not need the native library
     try:
         run(cfg, handler)

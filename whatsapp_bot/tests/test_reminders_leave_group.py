@@ -265,3 +265,34 @@ def test_new_employee_gets_the_picture_guide(handler, tmp_path, monkeypatch):
     m = make_text(handler, "5")                                   # menu 5: help text, no pictures
     m.send_image = lambda data, caption: pics.append(caption)
     assert handler.handle_text(m) == "tutorial" and len(pics) == 10 and "*6*" in handler.replies[-1]
+
+
+def test_app_checkin_is_checked_on_connectsplus(handler, backend):
+    backend.app_state = "not_marked"
+    assert handler.handle_text(make_text(handler, "I checked in on the app")) == "app_not_marked"
+    assert "does not show a check-in" in handler.replies[-1] and backend.helps == []     # reminders keep going
+    backend.app_state = "pending_checkout"
+    assert handler.handle_text(make_text(handler, "I checked in on the app")) == "app_checked_in"
+    assert "I can see your check-in" in handler.replies[-1] and backend.helps[-1]["kind"] == "app_checkin"
+
+
+def test_reminders_come_with_the_logo(handler, backend):
+    from bot.handler import BANNER
+    handler._sleep = lambda s: None
+    backend.outbox = {"contact_days": 0, "messages": [
+        {"id": 1, "person_id": 7, "phone": PHONE, "text": "⏰ Hi Ali, your check-in for today is missing."},
+        {"id": 2, "person_id": 7, "phone": PHONE, "text": "✅ HR approved your leave."}]}
+    texts, pics = [], []
+    assert handler.run_outbox(lambda p, t: texts.append(t), lambda p, data, cap: pics.append((data, cap))) == 2
+    assert pics == [(BANNER.read_bytes(), "⏰ Hi Ali, your check-in for today is missing.")]   # one message: logo + text
+    assert texts == ["✅ HR approved your leave."]                                        # HR notices stay text
+
+
+def test_reminder_falls_back_to_text_when_the_picture_fails(handler, backend):
+    handler._sleep = lambda s: None
+    backend.outbox = {"contact_days": 0, "messages": [{"id": 1, "person_id": 7, "phone": PHONE, "text": "⏰ check in"}]}
+    texts = []
+
+    def broken(phone, data, caption):
+        raise RuntimeError("upload failed")
+    assert handler.run_outbox(lambda p, t: texts.append(t), broken) == 1 and texts == ["⏰ check in"]

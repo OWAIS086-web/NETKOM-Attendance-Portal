@@ -262,6 +262,14 @@ def save_employees(items: list[PhoneItem], db: Session = Depends(get_db), _=Depe
             continue  # blank = not authorized
         if it.person_id not in names:
             raise HTTPException(404, f"Person {it.person_id} not found")
+        if phone.startswith("0") and not phone.startswith("00"):
+            raise HTTPException(400, f"Phone for {names[it.person_id]} starts with 0: write it with the country code, "
+                                     "e.g. +923001234567 (Pakistan) or +971501234567 (UAE)")
+        for cc, digits, country in (("92", 12, "Pakistan"), ("971", 12, "UAE")):
+            if phone.startswith(cc) and len(phone) != digits:
+                raise HTTPException(400, f"Phone for {names[it.person_id]} has {len(phone)} digits: a {country} mobile "
+                                         f"number with country code has {digits} (e.g. "
+                                         f"{'+923001234567' if cc == '92' else '+971501234567'})")
         if not 8 <= len(phone) <= 15:
             raise HTTPException(400, f"Invalid phone for {names[it.person_id]} (use international format, e.g. +923001234567)")
         if phone in seen:

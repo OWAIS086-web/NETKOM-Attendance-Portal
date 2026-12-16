@@ -30,9 +30,19 @@ def mask_phone(phone: str) -> str:
     return phone if len(phone) < 7 else f"{phone[:3]}****{phone[-3:]}"
 
 
+def _tails(employees: list[Employee]) -> dict[str, Employee]:
+    """Last 9 digits -> employee, leaving out endings two employees share."""
+    out: dict[str, Employee | None] = {}
+    for e in employees:
+        t = e.phone[-9:]
+        out[t] = None if t in out else e
+    return {t: e for t, e in out.items() if e is not None}
+
+
 class EmployeeDirectory:
     def __init__(self, employees: list[Employee], path: Path | None = None):
         self._by_phone = {e.phone: e for e in employees}
+        self._by_tail = _tails(employees)
         self._path = path
         self._mtime = path.stat().st_mtime if path and path.exists() else 0.0
 
@@ -43,13 +53,17 @@ class EmployeeDirectory:
         try:
             m = self._path.stat().st_mtime
             if m != self._mtime:
-                self._by_phone = EmployeeDirectory.from_csv(self._path)._by_phone
+                fresh = EmployeeDirectory.from_csv(self._path)
+                self._by_phone, self._by_tail = fresh._by_phone, fresh._by_tail
                 self._mtime = m
         except (OSError, EmployeeFileError):
             pass  # keep the last good list
 
     def lookup(self, phone: str) -> Employee | None:
-        return self._by_phone.get(normalize_phone(phone))
+        """By the full number, else by its last 9 digits (a number saved as 0300..., 300... or +92 300...
+        is the same phone) when exactly one employee has them."""
+        p = normalize_phone(phone)
+        return self._by_phone.get(p) or (self._by_tail.get(p[-9:]) if len(p) >= 9 else None)
 
     def __len__(self) -> int:
         return len(self._by_phone)

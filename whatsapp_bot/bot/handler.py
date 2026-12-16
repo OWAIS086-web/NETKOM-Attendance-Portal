@@ -31,11 +31,13 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
-from datetime import date
+from pathlib import Path
+from datetime import date, datetime
 from typing import Callable
 
-from . import commands, guide, intents, problems
+from . import app_reminders, commands, guide, intents, problems
 
+from .chatlog import ChatLog
 from .api_client import ApiAuthError, ApiError, AttendanceApi, ImageRejected
 from .config import Config
 from .employees import EmployeeDirectory, mask_phone
@@ -106,6 +108,16 @@ MAX_TEXT_REPLIES_PER_HOUR = 20
 RULES_TTL_S = 120
 SETTINGS_TTL_S = 120
 GROUP_MAX_AGE_S = 24 * 3600        # group photos older than this (e.g. after a long outage) are skipped
+LOGO = Path(__file__).resolve().parent / "assets" / "rehnuma.jpg"            # square: WhatsApp profile photo
+BANNER = Path(__file__).resolve().parent / "assets" / "rehnuma_banner.jpg"    # wide: with greetings and reminders
+
+
+def banner() -> bytes | None:
+    """The picture sent with greetings and reminders (the wide logo; the square one if it is missing)."""
+    for f in (BANNER, LOGO):
+        if f.is_file():
+            return f.read_bytes()
+    return None
 OUTBOX_MAX_PER_RUN = 40
 OUTBOX_GAP_S = (3.0, 8.0)          # random pause between messages the bot sends first
 PPE_NAMES = {"helmet": "helmet", "safety_jacket": "safety jacket", "blue_shirt": "blue shirt",
@@ -148,8 +160,11 @@ class _Pending:
 class AttendanceHandler:
     def __init__(self, cfg: Config, employees: EmployeeDirectory, api: AttendanceApi,
                  state: StateStore, now: Callable[[], float] = time.time,
-                 choose_turns: Callable[[], int] | None = None, sleep: Callable[[float], None] = time.sleep):
+                 choose_turns: Callable[[], int] | None = None, sleep: Callable[[float], None] = time.sleep,
+                 connects: app_reminders.ConnectsPlus | None = None, chatlog: ChatLog | None = None):
         self.cfg, self.employees, self.api, self.state, self._now = cfg, employees, api, state, now
+        self.chatlog = chatlog or ChatLog(api.save_chat, start=False)
+        self.connects = connects or (app_reminders.ConnectsPlus(cfg.connects_url) if cfg.connects_url else None)
         self._choose_turns = choose_turns or (lambda: secrets.choice((2, 3, 4)))
         self._sleep = sleep
         self._text_log: dict[str, list[float]] = {}
@@ -210,6 +225,7 @@ class AttendanceHandler:
         try:
             self._throttle()
             msg.reply(text)
+            self.chatlog.record(msg.sender_phone, "out", text)
         except Exception:  # a failed reply must never break processing
             log.exception("failed to send reply for message %s", msg.msg_id)
 
@@ -241,6 +257,7 @@ class AttendanceHandler:
         if not self.state.claim_message(msg.msg_id):
             return "duplicate"
         phone = msg.sender_phone or ""
+        self.chatlog.record(phone, "in", msg.text)
         self.employees.reload_if_changed()
         employee = self.employees.lookup(phone) if phone else None
         if employee is None:
@@ -248,7 +265,7 @@ class AttendanceHandler:
             if not (self.cfg.reply_to_unauthorized and self._text_allowed(phone or msg.msg_id)):
                 return "unauthorized"
             self._safe(msg.read)
-            self._say(msg, "👋 Hello! This is the NETKOM attendance bot.\n\n"
+            self._say(msg, f"👋 Hello! This is *{self.bot_name()}*, the ConnectAI attendance assistant.\n\n"
                            "⛔ This number is not registered for attendance. Please ask HR to add your WhatsApp number.")
             return "unauthorized"
         self.state.touch(phone)
@@ -362,8 +379,10 @@ class AttendanceHandler:
         if intent == intents.GREETING:
             salam = any(w in intents.normalise(text) for w in ("salam", "aoa", "assalam"))
             hello = "Wa Alaikum Assalam" if salam else "Hello"
-            self._say(msg, f"👋 {hello} *{first}*! Welcome to NETKOM Attendance.\n"
-                           "How are you doing today? 😊\n\nHow can I help you?\n\n" + intents.MENU)
+            text = (f"👋 {hello} *{first}*! I'm *{self.bot_name()}*, your ConnectAI attendance assistant.\n"
+                    "How are you doing today? 😊\n\nHow can I help you?\n\n" + intents.MENU)
+            if not self._send_logo(msg, text):
+                self._say(msg, text)
             return "greeted"
         self._say(msg, f"📲 Please check in on the *{self._app()}* app first.\n\n"   # attendance
                        "Problem with the app or phone? Then check in here instead:\n\n" + self._how(phone, rules))
@@ -385,6 +404,24 @@ class AttendanceHandler:
         return (f"🙁 Sorry to hear that, {first}. Please tell me your problem in a few words, for example:\n"
                 f"• _{self._app()} keeps crashing_\n• _no internet_\n• _location / GPS not working_\n"
                 "• _face not recognised_\n• _my phone is broken_\n• _my check-in shows absent_")
+
+    def _send_logo(self, msg, caption: str) -> bool:
+        """The bot's logo with the caption, as one message. False when it could not be sent (say it as text)."""
+        logo = banner() if msg.send_image else None
+        if logo is None:
+            return False
+        try:
+            self._throttle()
+            msg.send_image(logo, caption)
+            self.chatlog.record(msg.sender_phone, "out", caption, "image", media=logo)
+            return True
+        except Exception:
+            log.exception("could not send the logo")
+            return False
+
+    def bot_name(self) -> str:
+        """The bot's name (portal setting): used in greetings and as its WhatsApp profile name."""
+        return (self.bot_settings().get("bot_name") or "Rehnuma").strip()
 
     def _app(self) -> str:
         return (self.bot_settings().get("app_name") or "ConnectsPlus").strip()
@@ -441,12 +478,26 @@ class AttendanceHandler:
 
     def _app_checked_in(self, msg, employee) -> str:
         app = self._app()
+        first = (employee.name or 'there').split()[0]
+        try:
+            state = self.api.app_status(employee.person_id)     # what ConnectsPlus itself shows for today
+        except ApiError:
+            state = "unknown"
+        if state == "not_marked":
+            self._say(msg, f"🔎 Sorry {first}, *{app}* does not show a check-in for you today yet.\n"
+                           f"Please open {app} and check in again (wait until it confirms). If it does not work, "
+                           f"tell me the problem and you can check in here with a {self._what(employee)}.")
+            return "app_not_marked"
         try:
             self.api.request_help(employee.person_id, "app_checkin", (msg.text or "")[:300])
         except ApiError:
             self._say(msg, "⚠️ Attendance service is unavailable. Please try again shortly.")
             return "api_error"
-        self._say(msg, f"👍 Thank you, {(employee.name or 'there').split()[0]}! I noted that you checked in on "
+        if state == "pending_checkout":
+            self._say(msg, f"✅ Thank you, {first}! I can see your check-in on *{app}* today, so I will not remind "
+                           "you again today.")
+            return "app_checked_in"
+        self._say(msg, f"👍 Thank you, {first}! I noted that you checked in on "
                        f"*{app}* today, so I will not remind you again today.\n"
                        f"_If it does not show in {app}, tell me and you can check in here._")
         return "app_checked_in"
@@ -522,6 +573,7 @@ class AttendanceHandler:
             try:
                 self._throttle()
                 msg.send_image(data, caption)
+                self.chatlog.record(msg.sender_phone, "out", caption, "image", media=data)
             except Exception:
                 log.exception("could not send a guide picture")
                 self._say(msg, self._tutorial(rules))
@@ -625,6 +677,7 @@ class AttendanceHandler:
         if not self.state.claim_message(msg.msg_id):
             return "duplicate"
         phone = msg.sender_phone or ""
+        self.chatlog.record(phone, "in", f"{msg.lat:.5f},{msg.lon:.5f}", "location")
         self.employees.reload_if_changed()
         employee = self.employees.lookup(phone) if phone else None
         if employee is None:
@@ -658,15 +711,32 @@ class AttendanceHandler:
             return "duplicate"
         status = "error"
         phone = msg.sender_phone or ""
+        self.chatlog.record(phone, "in", msg.caption, "video" if msg.is_video else "photo", ref=msg.msg_id, hold=True)
         try:
             status = self._process(msg, phone)
         except Exception:
             log.exception("unexpected error for message %s", msg.msg_id)
             self._say(msg, "⚠️ Something went wrong. Please try again later.")
         finally:
+            self._log_media(msg, status)
             self._safe(msg.typing, False)
             self.state.finish_message(msg.msg_id, phone, status)
         return status
+
+    def _log_media(self, msg: IncomingImage, status: str) -> None:
+        """Put the photo/video itself on the Chats page: the one the check used, or (for an employee's message
+        turned away before it was downloaded, e.g. forwarded) downloaded now. Never for unknown numbers."""
+        try:
+            limit = self.cfg.max_video_bytes if msg.is_video else self.cfg.max_image_bytes
+            if (status not in ("unauthorized", "error") and not self.chatlog.has_media(msg.msg_id)
+                    and msg.declared_size <= limit):
+                data = msg.download()
+                if len(data) <= limit:
+                    self.chatlog.attach(msg.msg_id, data)
+        except Exception:   # noqa: BLE001  (only for the Chats page)
+            log.debug("could not keep the %s for the chat log", "video" if msg.is_video else "photo", exc_info=True)
+        finally:
+            self.chatlog.release(msg.msg_id)
 
     def _process(self, msg: IncomingImage, phone: str) -> str:
         self.employees.reload_if_changed()
@@ -720,6 +790,7 @@ class AttendanceHandler:
         self._safe(msg.typing, True)   # "typing..." while the face is checked
         try:
             data = msg.download()
+            self.chatlog.attach(msg.msg_id, data)
             kind = validate_video(data, limit) if msg.is_video else validate_image(data, limit)
         except InvalidImage as exc:
             log.info("rejected %s from %s: %s", what, tag, exc)
@@ -786,10 +857,39 @@ class AttendanceHandler:
             {g.strip().lower() for g in cfg.get("groups") or []}
 
     # ------------------------------------------------------------------ messages the bot sends first
-    def run_outbox(self, send: Callable[[str, str], None]) -> int:
-        """Send due reminders, HR decisions and leave follow-ups. send(phone, text). Only to employees who wrote to
+    @staticmethod
+    def with_logo(send: Callable[[str, str], None],
+                  send_image: Callable[[str, bytes, str], None] | None) -> Callable[[str, str], None]:
+        """send(phone, text) that sends the text as the caption of the logo (one message); plain text when there
+        is no logo or no way to send pictures, or the picture could not be sent."""
+        logo = banner() if send_image else None
+        if logo is None:
+            return send
+
+        def remind(phone: str, text: str) -> None:
+            try:
+                send_image(phone, logo, text)
+            except Exception:
+                log.exception("could not send the logo to %s; sending the text alone", mask_phone(phone))
+                send(phone, text)
+        return remind
+
+    def run_outbox(self, send: Callable[[str, str], None],
+                   send_image: Callable[[str, bytes, str], None] | None = None) -> int:
+        """Send due reminders, HR decisions and leave follow-ups. send(phone, text); with send_image(phone, image,
+        caption), every reminder comes with the logo. Only to employees who wrote to
         the bot within contact_days (writing first to someone who never did is what gets numbers
         banned), at most OUTBOX_MAX_PER_RUN per run, with random pauses. Returns messages sent."""
+        plain, remind_raw = send, self.with_logo(send, send_image)
+        pic = banner() if remind_raw is not send else None
+
+        def send(phone: str, text: str) -> None:
+            plain(phone, text)
+            self.chatlog.record(phone, "out", text)
+
+        def remind(phone: str, text: str) -> None:
+            remind_raw(phone, text)
+            self.chatlog.record(phone, "out", text, "image" if pic else "text", media=pic)
         try:
             box = self.api.outbox()
         except ApiError as exc:
@@ -809,7 +909,7 @@ class AttendanceHandler:
                 self._sleep(random.uniform(*OUTBOX_GAP_S))
             try:
                 self._throttle()
-                send(phone, m["text"])
+                (remind if m["text"].startswith("⏰") else send)(phone, m["text"])   # reminders: with the logo
             except Exception:
                 log.exception("could not send a reminder to %s", mask_phone(phone))
                 done.append({"id": m["id"], "result": "failed"})
@@ -821,9 +921,67 @@ class AttendanceHandler:
                 self.api.outbox_sent(done)
             except ApiError as exc:
                 log.warning("could not report sent reminders: %s", exc)
-        sent += self.leave_followups(send)
+        sent += self.leave_followups(remind)
+        sent += self.app_reminders(remind, OUTBOX_MAX_PER_RUN - sent)
         if sent:
             log.info("sent %d reminder/notice message(s)", sent)
+        return sent
+
+    def app_reminders(self, send: Callable[[str, str], None], limit: int = OUTBOX_MAX_PER_RUN) -> int:
+        """Remind everyone on ConnectsPlus (see app_reminders.py): check-in for people not checked in,
+        check-out for people present. Returns messages sent."""
+        cfg = self.bot_settings()
+        if self.connects is None or limit <= 0 or not cfg.get("reminders", True) or not cfg.get("app_reminders"):
+            return 0
+        now = datetime.fromtimestamp(self._now())
+        window = int(cfg.get("window_min") or 180)
+        if app_reminders.checkout_due(now, cfg.get("check_out") or "17:00", window):
+            return self._app_send(send, limit, f"{now.date()}:out", self.connects.pending_checkout,
+                                  lambda p, app: app_reminders.checkout_text(str(p.get("name") or ""), app), "check-out")
+        rounds = sorted(cfg.get("reminder_times") or [])[:max(1, int(cfg.get("app_reminder_rounds") or 1))]
+        due = app_reminders.due_round(now, rounds, window)
+        if due is None:
+            return 0
+        i, count, t = due
+        return self._app_send(send, limit, f"{now.date()}:{t.strftime('%H%M')}", self.connects.not_marked,
+                              lambda p, app: app_reminders.text(str(p.get("name") or ""), app, i, count),
+                              f"check-in round {i + 1}/{count}")
+
+    def _app_send(self, send, limit: int, round_key: str, fetch, make_text, what: str) -> int:
+        """Send make_text(person, app) once to each person fetch() returns who is not on the bot's employee list."""
+        done_key = f"{round_key}:done"
+        if self.state.app_sent(done_key):
+            return 0
+        try:
+            people = fetch()
+        except Exception as exc:   # noqa: BLE001  (ConnectsPlus down: try again next minute)
+            log.warning("could not read ConnectsPlus: %s", exc)
+            return 0
+        app = (self.bot_settings().get("app_name") or "ConnectsPlus").strip()
+        self.employees.reload_if_changed()
+        sent, left = 0, False
+        for p in people:
+            phone = app_reminders.intl_phone(str(p.get("phoneNumber") or ""), self.cfg.default_country_code)
+            if not phone or self.employees.lookup(phone) is not None:   # bad number / the portal reminds them
+                continue
+            key = f"{round_key}:{phone}"
+            if self.state.app_sent(key):
+                continue
+            if sent >= limit:
+                left = True
+                break
+            if sent:
+                self._sleep(random.uniform(*OUTBOX_GAP_S))
+            try:
+                self._throttle()
+                send(phone, make_text(p, app))
+            except Exception:
+                log.exception("could not send a ConnectsPlus reminder to %s", mask_phone(phone))
+            self.state.mark_app_sent(key)       # sent or failed: never twice in one round
+            sent += 1
+        if not left:
+            self.state.mark_app_sent(done_key)
+        log.info("ConnectsPlus %s reminders: %d message(s)", what, sent)
         return sent
 
     def _submit(self, msg, phone: str, employee, item: _Pending) -> str:

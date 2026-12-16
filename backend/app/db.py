@@ -168,6 +168,20 @@ class BotMessage(Base):
     result: Mapped[str | None] = mapped_column(String(20), nullable=True)   # sent | skipped
 
 
+class ChatMessage(Base):
+    """Every message in the bot's private chats, both ways (the Chats page). direction: in (from the person)
+    or out (from the bot); kind: text | photo | video | location | image (a picture the bot sent)."""
+    __tablename__ = "chat_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    phone: Mapped[str] = mapped_column(String(20), index=True)
+    person_id: Mapped[int | None] = mapped_column(ForeignKey("people.id", ondelete="SET NULL"), nullable=True)
+    direction: Mapped[str] = mapped_column(String(3))
+    kind: Mapped[str] = mapped_column(String(10), default="text")
+    text: Mapped[str] = mapped_column(String(4000), default="")
+    media: Mapped[str | None] = mapped_column(String(120), nullable=True)   # photo/video file under data/chat_media
+    at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+
+
 class HelpRequest(Base):
     """From the WhatsApp chat, for HR: kind "login" (forgotten login, approved by the HR Manager
     first), "problem" (an attendance problem the bot could not solve) or "app_checkin" (the

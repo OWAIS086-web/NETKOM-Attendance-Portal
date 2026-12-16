@@ -219,6 +219,7 @@ onBeforeUnmount(() => clearInterval(timer))
         <div class="grid">
           <label v-for="(t, i) in rounds" :key="i">Check-in check {{ i + 1 }}{{ i ? ' (optional)' : '' }}<input v-model="rounds[i]" type="time" /></label>
           <label>Check-out reminder at<input v-model="cfg.check_out" type="time" /></label>
+          <label>Bot name (greetings and WhatsApp profile)<input v-model="cfg.bot_name" maxlength="25" /></label>
           <label>Attendance app name<input v-model="cfg.app_name" maxlength="40" /></label>
           <label>Send up to (minutes late)<input v-model.number="cfg.window_min" type="number" min="15" max="720" /></label>
           <label>Only people who wrote to the bot in the last (days)<input v-model.number="cfg.contact_days" type="number" min="0" max="365" /></label>
@@ -229,6 +230,13 @@ onBeforeUnmount(() => clearInterval(timer))
           reminders stop. The reminders stop as soon as a check-in is recorded, and nobody who asked for leave that day is
           reminded. A check-out reminder goes to people still checked in. To protect the number from a WhatsApp ban, the bot only
           writes first to employees who have written to it recently (0 = everyone, not recommended), and spaces the messages out.</p>
+        <label class="check"><input type="checkbox" v-model="cfg.app_reminders" /> Also remind everyone {{ cfg.app_name }} lists as not checked in</label>
+        <label>For the first (check-in checks)<input v-model.number="cfg.app_reminder_rounds" type="number" min="1" max="4" /></label>
+        <p class="muted small">The bot reads {{ cfg.app_name }}'s list of people with no check-in today and sends each of them a
+          reminder at the check-in times above (only the first ones you choose here). People it lists as present (checked in, not
+          out) get only a check-out reminder at the check-out time. People on the bot's employee list get the
+          normal reminders instead. These people never wrote to the bot, so each message raises the risk of a WhatsApp ban: keep
+          the number of checks low.</p>
       </section>
       <section>
         <h4>👥 Attendance from a WhatsApp group</h4>

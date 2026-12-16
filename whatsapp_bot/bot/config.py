@@ -47,6 +47,10 @@ class Config:
     location_max_age_s: int = 600          # a shared location is used for this long
     log_level: str = "INFO"
     allow_insecure_http: bool = False
+    # ConnectsPlus: remind everyone it lists as not checked in (empty URL = off). Local phone numbers
+    # there (05x..., 5x...) get this country code.
+    connects_url: str = ""
+    default_country_code: str = "971"
 
     @property
     def temp_dir(self) -> Path:
@@ -98,6 +102,8 @@ class Config:
             location_max_age_s=int(e.get("LOCATION_MAX_AGE_S", "600")),
             log_level=e.get("LOG_LEVEL", "INFO").upper(),
             allow_insecure_http=insecure,
+            connects_url=e.get("CONNECTS_URL", "https://app.netkomconnects.com").strip().rstrip("/"),
+            default_country_code=e.get("DEFAULT_COUNTRY_CODE", "971").strip().lstrip("+"),
         )
         cfg.temp_dir.mkdir(parents=True, exist_ok=True)
         return cfg

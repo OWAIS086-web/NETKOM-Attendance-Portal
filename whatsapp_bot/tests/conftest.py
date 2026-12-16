@@ -45,11 +45,14 @@ class FakeBackend:
         self.helps = []
         self.reminder = {"check_in": "08:00", "check_out": "17:00", "own": [None, None], "enabled": True}
         self.mark_fields = []
+        self.app_state = None      # None: backend has no app-status endpoint
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path.startswith("/api/bot/"):
             body = json.loads(request.content) if request.content else None
+            if path.startswith("/api/bot/app-status/"):
+                return httpx.Response(200, json={"state": self.app_state}) if self.app_state else httpx.Response(404)
             if path == "/api/bot/settings":
                 return httpx.Response(200, json=self.settings)
             if path == "/api/bot/outbox":

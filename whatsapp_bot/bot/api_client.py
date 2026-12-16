@@ -122,6 +122,28 @@ class AttendanceApi:
         return self._json("POST", "/api/bot/leave", {"person_id": int(person_id), "start": start, "end": end,
                                                       "kind": kind, "note": note})
 
+    def app_status(self, person_id: int) -> str:
+        """Today's check-in on the attendance app (ConnectsPlus): not_marked | pending_checkout | not_listed | unknown."""
+        return str(self._json("GET", f"/api/bot/app-status/{person_id}").get("state") or "unknown")
+
+    def save_chat(self, items: list[dict]) -> None:
+        """Messages in the bot's private chats, for the portal's Chats page."""
+        self._json("POST", "/api/bot/chat", items)
+
+    def save_chat_media(self, meta: dict, data: bytes) -> None:
+        """One chat message with its photo/video, for the portal's Chats page."""
+        try:
+            r = self._client.post("/api/bot/chat/media", files={"file": ("media", data, "application/octet-stream")},
+                                  data={k: str(v) for k, v in meta.items() if v is not None})
+        except httpx.TransportError as exc:
+            raise ApiError(f"backend request failed: {exc}") from exc
+        if r.status_code == 401:
+            raise ApiAuthError("API key rejected by backend")
+        if r.status_code >= 500:
+            raise ApiError(f"backend HTTP {r.status_code}")
+        if r.status_code >= 400:
+            log.warning("chat photo/video not kept: HTTP %s", r.status_code)   # e.g. not a photo: drop it
+
     def request_help(self, person_id: int, kind: str = "login", note: str | None = None) -> dict:
         return self._json("POST", "/api/bot/help", {"person_id": int(person_id), "kind": kind, "note": note})
 

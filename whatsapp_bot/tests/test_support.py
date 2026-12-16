@@ -75,3 +75,35 @@ def test_employee_directory_reloads_when_file_changes(tmp_path):
     os.utime(f, (f.stat().st_atime, f.stat().st_mtime + 5))
     d.reload_if_changed()  # bad file keeps the last good list
     assert d.lookup("923009999999") is not None
+
+
+def test_local_number_in_employee_list_matches_whatsapp_number(tmp_path):
+    from bot.employees import EmployeeDirectory
+    f = tmp_path / "e.csv"
+    f.write_text("phone,person_id,name\n03191234580,128,awais\n0501234567,5,x\n0601234567,6,y\n")
+    d = EmployeeDirectory.from_csv(f)
+    assert d.lookup("923191234580").person_id == 128
+    assert d.lookup("+92 319 1234580").person_id == 128
+    assert d.lookup("971501234567").person_id == 5
+    assert d.lookup("923001234567") is None
+
+
+def test_greeting_uses_the_bot_name(handler, backend):
+    from tests.test_site_rules import make_text
+    assert handler.handle_text(make_text(handler, "hello")) == "greeted"
+    assert "I'm *Rehnuma*, your ConnectAI attendance assistant" in handler.replies[-1]
+    backend.settings["bot_name"] = "Rahbar"
+    handler._settings = None
+    handler.handle_text(make_text(handler, "salam"))
+    assert "I'm *Rahbar*" in handler.replies[-1] and "Wa Alaikum Assalam" in handler.replies[-1]
+
+
+def test_greeting_comes_with_the_logo(handler):
+    from tests.test_site_rules import make_text
+    from bot.handler import BANNER
+    pics = []
+    msg = make_text(handler, "hi")
+    msg.send_image = lambda data, caption: pics.append((data, caption))
+    n = len(handler.replies)
+    assert handler.handle_text(msg) == "greeted"
+    assert pics[0][0] == BANNER.read_bytes() and "Rehnuma" in pics[0][1] and len(handler.replies) == n   # one message
