@@ -35,7 +35,7 @@ from pathlib import Path
 from datetime import date, datetime
 from typing import Callable
 
-from . import app_reminders, commands, guide, intents, problems
+from . import app_reminders, commands, guide, intents, problems, strangers
 
 from .chatlog import ChatLog
 from .api_client import ApiAuthError, ApiError, AttendanceApi, ImageRejected
@@ -262,11 +262,7 @@ class AttendanceHandler:
         employee = self.employees.lookup(phone) if phone else None
         if employee is None:
             log.warning("text from unauthorized sender %s", mask_phone(phone) if phone else "unknown")
-            if not (self.cfg.reply_to_unauthorized and self._text_allowed(phone or msg.msg_id)):
-                return "unauthorized"
-            self._safe(msg.read)
-            self._say(msg, f"👋 Hello! This is *{self.bot_name()}*, the ConnectAI attendance assistant.\n\n"
-                           "⛔ This number is not registered for attendance. Please ask HR to add your WhatsApp number.")
+            self._not_employee(msg, phone)
             return "unauthorized"
         self.state.touch(phone)
         if not self._text_allowed(phone):
@@ -379,7 +375,7 @@ class AttendanceHandler:
         if intent == intents.GREETING:
             salam = any(w in intents.normalise(text) for w in ("salam", "aoa", "assalam"))
             hello = "Wa Alaikum Assalam" if salam else "Hello"
-            text = (f"👋 {hello} *{first}*! I'm *{self.bot_name()}*, your ConnectAI attendance assistant.\n"
+            text = (f"👋 {hello} *{first}*! I'm *{self.bot_name()}*.\n"
                     "How are you doing today? 😊\n\nHow can I help you?\n\n" + intents.MENU)
             if not self._send_logo(msg, text):
                 self._say(msg, text)
@@ -660,6 +656,17 @@ class AttendanceHandler:
                   + commands.REMIND_HELP)
         return "remind_saved" if cmd is not None else "remind_shown"
 
+    def _not_employee(self, msg, phone: str) -> None:
+        """A number that is not on the employee list: answer what they asked (strangers.py), every message,
+        within the per-number reply limit (MAX_TEXT_REPLIES_PER_HOUR)."""
+        if not (self.cfg.reply_to_unauthorized and phone) or not self._text_allowed(phone):
+            return
+        cfg = self.bot_settings()
+        media = ("video" if msg.is_video else "photo") if isinstance(msg, IncomingImage) else ""
+        self._safe(msg.read)
+        self._say(msg, strangers.reply(getattr(msg, "text", "") or "", self.bot_name(),
+                                       str(cfg.get("hr_contact") or ""), media))
+
     def _text_allowed(self, key: str) -> bool:
         now = self._now()
         hist = [t for t in self._text_log.get(key, []) if now - t < 3600]
@@ -745,8 +752,7 @@ class AttendanceHandler:
         what = "video" if msg.is_video else "photo"
         if employee is None:
             log.warning("%s from unauthorized sender %s", what, tag)
-            if self.cfg.reply_to_unauthorized:
-                self._say(msg, "⛔ This number is not registered for attendance. Please ask HR to add it.")
+            self._not_employee(msg, phone)
             return "unauthorized"
         self.state.assign(msg.msg_id, phone)
         self.state.touch(phone)

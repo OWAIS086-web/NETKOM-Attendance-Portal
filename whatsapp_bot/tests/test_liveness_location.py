@@ -126,7 +126,7 @@ def test_safe_defaults(monkeypatch, tmp_path):
         monkeypatch.delenv(k, raising=False)
     c = Config.from_env(tmp_path / "none.env")
     assert (c.max_images_per_hour, c.reply_to_unauthorized, c.require_liveness, c.max_replies_per_minute) == \
-        (10, False, True, 20)
+        (10, True, True, 20)
 
 
 def test_adapter_reads_video_and_location():

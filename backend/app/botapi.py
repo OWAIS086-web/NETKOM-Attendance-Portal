@@ -39,6 +39,7 @@ KEY = "whatsapp_bot"
 DEFAULTS = {
     "reminders": True,
     "reminder_times": ["08:00", "09:00", "10:00", "11:00"],   # missed check-in rounds
+    "hr_contact": "",              # shared with people not on the employee list who ask how to reach HR
     "bot_name": "Rehnuma",         # the bot's name in its greetings and its WhatsApp profile name
     "app_name": "ConnectsPlus",    # the attendance app employees check in on first (the bot is the backup)
     "check_out": "17:00",
@@ -93,6 +94,7 @@ class SettingsIn(BaseModel):
     check_out: str = "17:00"
     app_name: str = Field("ConnectsPlus", min_length=1, max_length=40)
     bot_name: str = Field("Rehnuma", min_length=1, max_length=25)
+    hr_contact: str = Field("", max_length=120)
     window_min: int = Field(180, ge=15, le=720)
     contact_days: int = Field(30, ge=0, le=365)
     app_reminders: bool = True

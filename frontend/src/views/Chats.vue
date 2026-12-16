@@ -41,7 +41,18 @@ function dayLabel(iso) {
 }
 const newDay = (i) => i === 0 || messages.value[i - 1].at.slice(0, 10) !== messages.value[i].at.slice(0, 10)
 const first = (i) => i === 0 || newDay(i) || messages.value[i - 1].direction !== messages.value[i].direction
-const preview = (m) => m.text || KIND[m.kind] || ''
+const preview = (m) => plain(m.text) || KIND[m.kind] || ''
+// WhatsApp formatting: *bold*, _italic_, ~strike~, ```mono``` (text is escaped first, so no HTML gets in)
+function fmt(text) {
+  const esc = (text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  const edge = '(^|[\\s([{"\'.,!?:;])'
+  return esc
+    .replace(/```([\s\S]+?)```/g, '<code>$1</code>')
+    .replace(new RegExp(edge + '\\*(\\S(?:[^*\\n]*\\S)?)\\*(?=$|[\\s)\\]}.,!?:;])', 'g'), '$1<b>$2</b>')
+    .replace(new RegExp(edge + '_(\\S(?:[^_\\n]*\\S)?)_(?=$|[\\s)\\]}.,!?:;])', 'g'), '$1<i>$2</i>')
+    .replace(new RegExp(edge + '~(\\S(?:[^~\\n]*\\S)?)~(?=$|[\\s)\\]}.,!?:;])', 'g'), '$1<s>$2</s>')
+}
+const plain = (text) => (text || '').replace(/[*_~`]/g, '')
 const mapUrl = (t) => `https://www.google.com/maps?q=${encodeURIComponent(t)}`
 
 async function loadChats() {
@@ -128,7 +139,7 @@ onBeforeUnmount(() => clearInterval(timer))
                 <a v-if="m.kind === 'location'" :href="mapUrl(m.text)" target="_blank" rel="noopener" class="loc">
                   <span class="pin">📍</span><span><b>Location</b><br /><small>{{ m.text }} · open map</small></span>
                 </a>
-                <span v-else-if="m.text" class="txt">{{ m.text }}</span>
+                <span v-else-if="m.text" class="txt" v-html="fmt(m.text)" />
                 <span class="meta">{{ m.at.slice(11, 16) }}<span v-if="m.direction === 'out'" class="tick">✓✓</span></span>
               </div>
             </div>
@@ -210,6 +221,7 @@ onBeforeUnmount(() => clearInterval(timer))
 .bubble.pic { padding: 3px 3px 6px; width: 330px; }
 .bubble.pic .txt { display: block; padding: 6px 6px 0; }
 .txt { white-space: pre-wrap; word-break: break-word; }
+.txt :deep(code) { font-family: Consolas, monospace; font-size: 13px; }
 .meta { float: right; margin: 6px 0 -5px 12px; font-size: 11px; color: rgba(233,237,239,.6); white-space: nowrap; position: relative; top: 3px; }
 .bubble.pic .meta { margin-right: 4px; }
 .tick { color: var(--wa-tick); margin-left: 3px; letter-spacing: -3px; padding-right: 3px; }

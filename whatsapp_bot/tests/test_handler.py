@@ -150,7 +150,11 @@ def test_text_from_unregistered_number(handler, cfg):
     assert handler.replies == []
     object.__setattr__(cfg, "reply_to_unauthorized", True)
     handler.handle_text(text_msg(handler, "hi", phone="15550001111"))
-    assert "not registered" in handler.replies[0]
+    assert "not registered as a Connect employee" in handler.replies[0] and "Rehnuma" in handler.replies[0]
+    handler.handle_text(text_msg(handler, "Can you plz ask her to add me on my behaf", phone="15550001111"))
+    assert "noted your request" in handler.replies[-1]
+    handler.handle(make_msg(handler, phone="15550001111"))
+    assert "did not use it" in handler.replies[-1] and len(handler.replies) == 3     # every message answered
 
 
 def test_text_ignored_cases_and_duplicates(handler):

@@ -91,7 +91,7 @@ def test_local_number_in_employee_list_matches_whatsapp_number(tmp_path):
 def test_greeting_uses_the_bot_name(handler, backend):
     from tests.test_site_rules import make_text
     assert handler.handle_text(make_text(handler, "hello")) == "greeted"
-    assert "I'm *Rehnuma*, your ConnectAI attendance assistant" in handler.replies[-1]
+    assert "I'm *Rehnuma*.\n" in handler.replies[-1]
     backend.settings["bot_name"] = "Rahbar"
     handler._settings = None
     handler.handle_text(make_text(handler, "salam"))

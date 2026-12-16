@@ -221,6 +221,7 @@ onBeforeUnmount(() => clearInterval(timer))
           <label>Check-out reminder at<input v-model="cfg.check_out" type="time" /></label>
           <label>Bot name (greetings and WhatsApp profile)<input v-model="cfg.bot_name" maxlength="25" /></label>
           <label>Attendance app name<input v-model="cfg.app_name" maxlength="40" /></label>
+          <label>HR contact for people not on the list<input v-model="cfg.hr_contact" maxlength="120" placeholder="e.g. hr@company.com or +971 50 123 4567" /></label>
           <label>Send up to (minutes late)<input v-model.number="cfg.window_min" type="number" min="15" max="720" /></label>
           <label>Only people who wrote to the bot in the last (days)<input v-model.number="cfg.contact_days" type="number" min="0" max="365" /></label>
         </div>
