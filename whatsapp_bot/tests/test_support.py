@@ -91,7 +91,7 @@ def test_local_number_in_employee_list_matches_whatsapp_number(tmp_path):
 def test_greeting_uses_the_bot_name(handler, backend):
     from tests.test_site_rules import make_text
     assert handler.handle_text(make_text(handler, "hello")) == "greeted"
-    assert "I'm *Rehnuma*.\n" in handler.replies[-1]
+    assert "I'm *Rehnuma*, the AI assistant for Netkom employees.\n" in handler.replies[-1]
     backend.settings["bot_name"] = "Rahbar"
     handler._settings = None
     handler.handle_text(make_text(handler, "salam"))
@@ -107,3 +107,24 @@ def test_greeting_comes_with_the_logo(handler):
     n = len(handler.replies)
     assert handler.handle_text(msg) == "greeted"
     assert pics[0][0] == BANNER.read_bytes() and "Rehnuma" in pics[0][1] and len(handler.replies) == n   # one message
+
+
+def test_already_checked_in_in_many_words():
+    from bot import intents
+    for t in ("i am already check in at 8:00", "already checkin", "check in ho gaya", "attendance laga di hai"):
+        assert intents.classify(t) == intents.APP_CHECKED_IN, t
+
+
+def test_small_talk_gets_a_friendly_answer(handler):
+    from tests.test_site_rules import make_text
+    assert handler.handle_text(make_text(handler, "i love you")) == "small_talk"
+    assert "kind of you" in handler.replies[-1] and "AI assistant for Netkom employees" in handler.replies[-1]
+    assert handler.handle_text(make_text(handler, "who are you?")) == "small_talk" and "I can help you" in handler.replies[-1]
+    assert handler.handle_text(make_text(handler, "bye")) == "small_talk" and "Take care" in handler.replies[-1]
+    assert handler.handle_text(make_text(handler, "I love you, I am sick today")) != "small_talk"   # the request wins
+
+
+def test_not_understood_is_friendly(handler):
+    from tests.test_site_rules import make_text
+    assert handler.handle_text(make_text(handler, "blah blah")) == "clarify"
+    assert "didn't quite get that" in handler.replies[-1] and "7️⃣" in handler.replies[-1]

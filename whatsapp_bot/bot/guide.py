@@ -1,10 +1,11 @@
-"""Picture guide: how to check in on the attendance app (ConnectsPlus), step by step.
+"""Picture guides for the app (ConnectsPlus), step by step.
 
-The screenshots are the image files in GUIDE_DIR (default: whatsapp_bot/screen shot), sent in
-the order of the number in their name ("step 0.jpeg", "step 1.jpeg", ...). To change the guide,
-replace or add files there; the folder is read each time the guide is sent. CAPTIONS has the
-text under each picture for the current 5 screenshots; with a different number of pictures each
-gets a plain "Step n of N" caption.
+Two guides share the folder GUIDE_DIR (default: whatsapp_bot/screen shot), each sent in the order
+of the number in the file names:
+- checking in: "step 0.jpeg", "step 1.jpeg", ... (captions: CAPTIONS)
+- HR requests: "Hr step 0.jpeg", "Hr step 1.jpeg", ... (captions: HR_CAPTIONS)
+To change a guide, replace or add files there; the folder is read each time a guide is sent.
+With a different number of pictures than captions, each gets a plain "Step n of N" caption.
 """
 from __future__ import annotations
 
@@ -17,11 +18,21 @@ IMAGE_TYPES = {".jpg", ".jpeg", ".png"}
 MAX_BYTES = 4 * 1024 * 1024
 
 CAPTIONS = [
-    "*Step 1 of 5:* Open the *{app}* app on your phone (the red *Connects* icon).",
+    "*Step 1 of 5:* Open the *{app}* app on your phone (the red *{app}* icon).",
     "*Step 2 of 5:* Wait for the loading screen. It can take a few seconds (sometimes a minute).",
     "*Step 3 of 5:* On the home screen tap *Attendance* (top left).",
     "*Step 4 of 5:* Wait while the app gets your location. Keep Location / GPS *on*.",
     "*Step 5 of 5:* Check it says *You are inside office*, then tap *CHECK IN*. Done ✅",
+]
+HR_CAPTIONS = [
+    "*Step 1 of 5:* Open the *{app}* app on your phone (the red *{app}* icon).",
+    "*Step 2 of 5:* Wait for the loading screen. It can take a few seconds (sometimes a minute).",
+    "*Step 3 of 5:* Tap *Work* at the bottom, then tap *HR Request*.",
+    "*Step 4 of 5:* Choose your request type: *Change Bank Details*, *Delay Deduction*, *Deduction Refund*, "
+    "*Missed Allowance*, *Add Mobile Allowance* ...",
+    "*Step 5 of 5:* Scroll down for more: *Overtime Query*, *Resignation Notice*, *Highlight Achievement*, "
+    "*Grievance*. Tap one, fill in the form and submit ✅\n\nTo see your past requests, tap the 🕘 "
+    "history icon at the top right.",
 ]
 
 
@@ -31,10 +42,20 @@ def _number(p: Path) -> tuple[int, str]:
 
 
 def steps(app: str, folder: Path | None = None) -> list[tuple[bytes, str]]:
-    """[(image bytes, caption)] in order; [] when the folder is missing or empty."""
+    """Check-in guide: [(image bytes, caption)] in order; [] when the folder is missing or empty."""
+    return _pictures(app, folder, "step", CAPTIONS)
+
+
+def hr_steps(app: str, folder: Path | None = None) -> list[tuple[bytes, str]]:
+    """HR request guide: [(image bytes, caption)] in order; [] when there are no "Hr step" pictures."""
+    return _pictures(app, folder, "hr step", HR_CAPTIONS)
+
+
+def _pictures(app: str, folder: Path | None, prefix: str, captions: list[str]) -> list[tuple[bytes, str]]:
     folder = folder or GUIDE_DIR
     try:
-        files = sorted((p for p in folder.iterdir() if p.suffix.lower() in IMAGE_TYPES and p.is_file()), key=_number)
+        files = sorted((p for p in folder.iterdir() if p.suffix.lower() in IMAGE_TYPES and p.is_file()
+                        and re.sub(r"[\s_-]+", " ", p.stem.lower()).startswith(prefix)), key=_number)
     except OSError:
         return []
     out = []
@@ -45,6 +66,6 @@ def steps(app: str, folder: Path | None = None) -> list[tuple[bytes, str]]:
             data = p.read_bytes()
         except OSError:
             continue
-        caption = (CAPTIONS[i] if len(files) == len(CAPTIONS) else f"*Step {i + 1} of {len(files)}*")
+        caption = (captions[i] if len(files) == len(captions) else f"*Step {i + 1} of {len(files)}*")
         out.append((data, caption.replace("{app}", app)))
     return out

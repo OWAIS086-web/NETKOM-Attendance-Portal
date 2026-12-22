@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { api } from '../api'
+import { ask } from '../dialog'
 
 const st = ref(null)
 const rows = ref([])
@@ -23,7 +24,7 @@ async function refresh() {
   try { st.value = await api.get('/api/whatsapp/status') } catch (e) { error.value = e.message }
 }
 async function act(path, confirmText) {
-  if (confirmText && !confirm(confirmText)) return
+  if (confirmText && !(await ask(confirmText))) return
   busy.value = true
   error.value = ''
   try { await api.json(path, {}); await refresh() } catch (e) { error.value = e.message } finally { busy.value = false }
@@ -38,6 +39,13 @@ async function savePhones() {
     await refresh()
   } catch (e) { error.value = e.message }
 }
+// Remove a number: that employee can no longer use the bot (their reminder times are cleared too)
+async function removePhone(r) {
+  if (!(await ask({ title: `Remove ${r.name}'s number?`, message: 'They can no longer mark attendance or get reminders on WhatsApp.',
+    details: ['Add a number again at any time.'], ok: 'Remove number', danger: true, undo: true }))) return
+  r.phone = ''; r.remind_in = ''; r.remind_out = ''
+  await savePhones()
+}
 // ---- bot settings: reminders, the watched group, keeping photos/videos
 const cfg = ref(null)
 const groupsText = ref('')
@@ -48,6 +56,12 @@ async function loadCfg() {
   groupsText.value = (cfg.value.groups || []).join('\n')
   const t = cfg.value.reminder_times || []
   rounds.value = [0, 1, 2, 3].map((i) => t[i] || '')
+}
+const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']     // index = work_days value (Monday = 0)
+function toggleDay(i) {
+  const d = new Set(cfg.value.work_days || [0, 1, 2, 3, 4, 5])
+  if (d.has(i)) { if (d.size > 1) d.delete(i) } else d.add(i)
+  cfg.value.work_days = [...d].sort()
 }
 async function saveCfg() {
   error.value = ''; cfgMsg.value = ''
@@ -61,26 +75,8 @@ async function saveCfg() {
   } catch (e) { error.value = e.message }
 }
 
-// ---- leave and login requests from WhatsApp, decided by HR
-const req = ref({ leave: [], help: [] })
-const reqMsg = ref('')
-async function loadReq() { req.value = await api.get('/api/bot/requests') }
-async function decide(kind, item, approve) {
-  error.value = ''; reqMsg.value = ''
-  try {
-    await api.put(`/api/bot/requests/${kind}/${item.id}`, { approve })
-    reqMsg.value = `${item.name}: ${approve ? 'approved' : 'rejected'}. The employee is told on WhatsApp.`
-    await loadReq()
-  } catch (e) { error.value = e.message }
-}
-const KIND = { login: 'Forgot login', problem: 'Attendance problem', app_checkin: 'Checked in on app' }
-const fmtDay = (d) => new Date(d + 'T00:00').toLocaleDateString(undefined, { day: '2-digit', month: 'short' })
-const pendingCount = computed(() => req.value.leave.filter((x) => x.status === 'pending').length
-  + req.value.help.filter((x) => x.status === 'pending').length)
-
 onMounted(() => {
   refresh(); loadRows().catch((e) => (error.value = e.message)); loadCfg().catch((e) => (error.value = e.message))
-  loadReq().catch((e) => (error.value = e.message))
   timer = setInterval(refresh, 2000)
 })
 onBeforeUnmount(() => clearInterval(timer))
@@ -126,7 +122,7 @@ onBeforeUnmount(() => clearInterval(timer))
       </button>
       <button v-else class="ghost" :disabled="busy" @click="act('/api/whatsapp/stop')">Stop bot</button>
       <button v-if="st.linked || st.running" class="danger" :disabled="busy"
-        @click="act('/api/whatsapp/reset', 'Unlink this WhatsApp account? You will need to scan a new QR code.')">
+        @click="act('/api/whatsapp/reset', { title: 'Unlink this WhatsApp account?', message: 'The bot stops and is signed out of WhatsApp.', details: ['To use it again, scan a new QR code with the bot phone.'], ok: 'Unlink', danger: true, undo: true })">
         Unlink account
       </button>
     </div>
@@ -142,7 +138,7 @@ onBeforeUnmount(() => clearInterval(timer))
     <div class="wa-table">
       <table>
         <thead><tr><th>Employee</th><th>Code</th><th>WhatsApp number</th>
-          <th title="Empty = company times, a time = their first round, or 'off'">Check-in reminders from</th><th title="Empty = company time, or 'off'">Check-out reminder</th></tr></thead>
+          <th title="Empty = company times, a time = their first round, or 'off'">Check-in reminders from</th><th title="Empty = company time, or 'off'">Check-out reminder</th><th></th></tr></thead>
         <tbody>
           <tr v-for="r in rows" :key="r.person_id">
             <td>{{ r.name }}</td>
@@ -150,8 +146,9 @@ onBeforeUnmount(() => clearInterval(timer))
             <td><input v-model="r.phone" placeholder="+92…" inputmode="tel" /></td>
             <td><input v-model="r.remind_in" class="time" :placeholder="cfg ? cfg.reminder_times[0] : '08:00'" maxlength="5" /></td>
             <td><input v-model="r.remind_out" class="time" :placeholder="cfg ? cfg.check_out : '17:00'" maxlength="5" /></td>
+            <td><button v-if="r.phone" class="danger tiny" title="Remove this number" @click="removePhone(r)">Remove</button></td>
           </tr>
-          <tr v-if="!rows.length"><td colspan="5" class="muted">Register people first.</td></tr>
+          <tr v-if="!rows.length"><td colspan="6" class="muted">Register people first.</td></tr>
         </tbody>
       </table>
     </div>
@@ -164,100 +161,90 @@ onBeforeUnmount(() => clearInterval(timer))
     </div>
   </div>
 
-  <div class="panel" style="margin-top: 16px">
-    <h3>Requests from WhatsApp <span v-if="pendingCount" class="badge warn">{{ pendingCount }} waiting</span></h3>
-    <p class="muted">Employees ask for these in the chat in their own words. Approve or reject: the bot tells the employee on
-      WhatsApp. Approved leave days show as <b>leave</b> (not absent) in Attendance.</p>
-    <h4>📝 Leave</h4>
-    <div class="wa-table">
-      <table>
-        <thead><tr><th>Employee</th><th>Dates</th><th>Days</th><th>Type</th><th>Reason</th><th>Status</th><th></th></tr></thead>
-        <tbody>
-          <tr v-for="x in req.leave" :key="'l' + x.id">
-            <td>{{ x.name }}</td>
-            <td>{{ fmtDay(x.start) }}<template v-if="x.end !== x.start"> – {{ fmtDay(x.end) }}</template></td>
-            <td>{{ x.days }}</td><td>{{ x.kind }}</td><td class="muted">{{ x.note || '—' }}</td>
-            <td><span class="badge" :class="{ warn: x.status === 'pending' }">{{ x.status }}</span></td>
-            <td class="nowrap"><template v-if="x.status === 'pending'">
-              <button class="tiny" @click="decide('leave', x, true)">Approve</button>
-              <button class="tiny ghost" @click="decide('leave', x, false)">Reject</button></template></td>
-          </tr>
-          <tr v-if="!req.leave.length"><td colspan="7" class="muted">No leave requests in the last 30 days.</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <h4>🛠️ Login, attendance problems and app check-ins</h4>
-    <div class="wa-table">
-      <table>
-        <thead><tr><th>Employee</th><th>What</th><th>When</th><th>Their message</th><th>Status</th><th></th></tr></thead>
-        <tbody>
-          <tr v-for="x in req.help" :key="'h' + x.id">
-            <td>{{ x.name }}</td><td>{{ KIND[x.kind] || x.kind }}</td><td>{{ new Date(x.created_at).toLocaleString() }}</td>
-            <td class="muted">{{ x.note || '—' }}</td>
-            <td><span class="badge" :class="{ warn: x.status === 'pending' }">{{ x.status }}</span></td>
-            <td class="nowrap"><template v-if="x.status === 'pending'">
-              <button class="tiny" @click="decide('help', x, true)">{{ x.kind === 'problem' ? 'Resolved' : 'Approve' }}</button>
-              <button class="tiny ghost" @click="decide('help', x, false)">{{ x.kind === 'problem' ? 'Close' : 'Reject' }}</button></template></td>
-          </tr>
-          <tr v-if="!req.help.length"><td colspan="6" class="muted">Nothing in the last 30 days.</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="muted small"><b>Forgotten login:</b> after approving, give the employee their login details yourself (the bot tells
-      them HR will contact them). <b>Attendance problem:</b> one the bot could not fix (e.g. "shows absent"); mark it resolved or
-      close it and the employee is told. <b>Checked in on app:</b> the employee told the bot they checked in on the app, so that
-      day's reminders stopped. It is not a verified check-in here: compare with the app if needed.</p>
-    <span v-if="reqMsg" class="ok">{{ reqMsg }}</span>
-  </div>
-
   <div v-if="cfg" class="panel" style="margin-top: 16px">
-    <h3>Reminders, group photos and stored photos</h3>
-    <div class="cfg">
-      <section>
-        <h4>⏰ Reminders</h4>
-        <label class="check"><input type="checkbox" v-model="cfg.reminders" /> Send missed check-in and check-out reminders on WhatsApp</label>
-        <div class="grid">
-          <label v-for="(t, i) in rounds" :key="i">Check-in check {{ i + 1 }}{{ i ? ' (optional)' : '' }}<input v-model="rounds[i]" type="time" /></label>
-          <label>Check-out reminder at<input v-model="cfg.check_out" type="time" /></label>
-          <label>Bot name (greetings and WhatsApp profile)<input v-model="cfg.bot_name" maxlength="25" /></label>
-          <label>Attendance app name<input v-model="cfg.app_name" maxlength="40" /></label>
-          <label>HR contact for people not on the list<input v-model="cfg.hr_contact" maxlength="120" placeholder="e.g. hr@company.com or +971 50 123 4567" /></label>
-          <label>Send up to (minutes late)<input v-model.number="cfg.window_min" type="number" min="15" max="720" /></label>
-          <label>Only people who wrote to the bot in the last (days)<input v-model.number="cfg.contact_days" type="number" min="0" max="365" /></label>
+    <div class="cfg-head">
+      <div>
+        <h3>Bot settings</h3>
+        <p class="muted small">Reminders, group photos and stored photos. The bot picks up changes within 2 minutes.</p>
+      </div>
+      <button @click="saveCfg">Save bot settings</button>
+    </div>
+
+    <div class="cards">
+      <!-- the bot itself -->
+      <section class="card">
+        <header><span class="ico">🤖</span><div><h4>Bot</h4><small>Name and contact shown in chats</small></div></header>
+        <label>Bot name <small>greetings and WhatsApp profile</small><input v-model="cfg.bot_name" maxlength="25" /></label>
+        <label>Attendance app name<input v-model="cfg.app_name" maxlength="40" /></label>
+        <label>HR contact <small>for people not on the list</small><input v-model="cfg.hr_contact" maxlength="120" placeholder="hr@company.com or +971 50 123 4567" /></label>
+      </section>
+
+      <!-- reminders -->
+      <section class="card" :class="{ off: !cfg.reminders }">
+        <header><span class="ico">⏰</span><div><h4>Reminders</h4><small>Times are Pakistan time (this server's clock)</small></div>
+          <label class="switch" title="Send reminders on WhatsApp"><input type="checkbox" v-model="cfg.reminders" /><i /></label></header>
+        <div class="days" role="group" aria-label="Work days">
+          <span>Work days</span>
+          <button v-for="(d, i) in DAYS" :key="d" type="button" class="day" :class="{ on: (cfg.work_days || [0, 1, 2, 3, 4, 5]).includes(i) }"
+            :aria-pressed="(cfg.work_days || [0, 1, 2, 3, 4, 5]).includes(i)" @click="toggleDay(i)">{{ d }}</button>
         </div>
-        <p class="muted small">Employees check in on the attendance app first; WhatsApp is the backup when the app or phone has a
-          problem. At each check-in time the bot checks attendance and reminds everyone whose check-in is still missing
-          ("Please check in on {{ cfg.app_name }}", 3 or 4 times a day). If they reply that they checked in on the app, that day's
-          reminders stop. The reminders stop as soon as a check-in is recorded, and nobody who asked for leave that day is
-          reminded. A check-out reminder goes to people still checked in. To protect the number from a WhatsApp ban, the bot only
-          writes first to employees who have written to it recently (0 = everyone, not recommended), and spaces the messages out.</p>
-        <label class="check"><input type="checkbox" v-model="cfg.app_reminders" /> Also remind everyone {{ cfg.app_name }} lists as not checked in</label>
-        <label>For the first (check-in checks)<input v-model.number="cfg.app_reminder_rounds" type="number" min="1" max="4" /></label>
-        <p class="muted small">The bot reads {{ cfg.app_name }}'s list of people with no check-in today and sends each of them a
-          reminder at the check-in times above (only the first ones you choose here). People it lists as present (checked in, not
-          out) get only a check-out reminder at the check-out time. People on the bot's employee list get the
-          normal reminders instead. These people never wrote to the bot, so each message raises the risk of a WhatsApp ban: keep
-          the number of checks low.</p>
+        <div class="times">
+          <label v-for="(t, i) in rounds" :key="i">Check-in {{ i + 1 }}<small v-if="i">optional</small><input v-model="rounds[i]" type="time" /></label>
+          <label class="out">Check-out<input v-model="cfg.check_out" type="time" /></label>
+        </div>
+        <div class="two">
+          <label>Send up to <small>minutes late</small><input v-model.number="cfg.window_min" type="number" min="15" max="720" /></label>
+          <label>Only people who wrote in the last <small>days (0 = everyone)</small><input v-model.number="cfg.contact_days" type="number" min="0" max="365" /></label>
+        </div>
+        <ul class="facts">
+          <li>Reminders go out only on the work days above (off days, like Sunday, get none).</li>
+          <li>The first reminder asks people to check in as they start the day; later ones say the check-in is missing.</li>
+          <li>They stop once a check-in is recorded, the person says they checked in on the app, or asked for leave that day.</li>
+          <li>The check-out reminder goes to people still checked in.</li>
+          <li>🛡️ To avoid a WhatsApp ban the bot only writes first to people who wrote to it recently.</li>
+        </ul>
       </section>
-      <section>
-        <h4>👥 Attendance from a WhatsApp group</h4>
-        <label class="check"><input type="checkbox" v-model="cfg.group_attendance" /> Record photos posted in these groups</label>
-        <label class="block">Group names (one per line, exactly as in WhatsApp)<textarea v-model="groupsText" rows="3" /></label>
-        <p class="muted small">The bot's WhatsApp number must be a member of the group. Everyone recognised in a photo posted there is
-          checked in at the time the photo was posted (a later photo never checks them out). The bot posts <b>nothing</b> in the group:
-          the result shows only here in the portal (source "WhatsApp group").</p>
+
+      <!-- ConnectsPlus -->
+      <section class="card" :class="{ off: !cfg.app_reminders || !cfg.reminders }">
+        <header><span class="ico">📲</span><div><h4>{{ cfg.app_name }} reminders</h4><small>People only on {{ cfg.app_name }}</small></div>
+          <label class="switch" :title="`Remind everyone ${cfg.app_name} lists as not checked in`"><input type="checkbox" v-model="cfg.app_reminders" /><i /></label></header>
+        <label>Use the first <small>check-in times (1–4)</small><input v-model.number="cfg.app_reminder_rounds" type="number" min="1" max="4" /></label>
+        <ul class="facts">
+          <li>Right before sending, the bot asks {{ cfg.app_name }} who has not checked in, and reminds only them.</li>
+          <li>People checked in but not out get the check-out reminder.</li>
+          <li>⚠️ They never wrote to the bot, so every message raises the ban risk: keep this at 1.</li>
+        </ul>
       </section>
-      <section>
-        <h4>📷 Stored photos and videos</h4>
-        <label class="check"><input type="checkbox" v-model="cfg.save_proofs" /> Keep the photo / video of each check-in and check-out</label>
-        <label class="inline">Delete them after (days)<input v-model.number="cfg.keep_days" type="number" min="1" max="3650" /></label>
-        <p class="muted small">Shown in Attendance (tick one person, then "In" / "Out" in their log). They show employees' faces,
-          so keep them only as long as you need them.</p>
+
+      <!-- group photos -->
+      <section class="card" :class="{ off: !cfg.group_attendance }">
+        <header><span class="ico">👥</span><div><h4>Group photos</h4><small>Attendance from WhatsApp groups</small></div>
+          <label class="switch" title="Record photos posted in these groups"><input type="checkbox" v-model="cfg.group_attendance" /><i /></label></header>
+        <label>Group names <small>one per line, exactly as in WhatsApp</small><textarea v-model="groupsText" rows="3" placeholder="UAE NETKOM HSE PROGRAM" /></label>
+        <ul class="facts">
+          <li>The bot's number must be in the group.</li>
+          <li>Everyone recognised in a photo is checked in at the time it was posted.</li>
+          <li>The bot posts nothing in the group; results show on the WhatsApp group page.</li>
+        </ul>
+      </section>
+
+      <!-- stored photos -->
+      <section class="card" :class="{ off: !cfg.save_proofs }">
+        <header><span class="ico">📷</span><div><h4>Stored photos and videos</h4><small>Proof of each check-in and check-out</small></div>
+          <label class="switch" title="Keep the photo / video of each check-in and check-out"><input type="checkbox" v-model="cfg.save_proofs" /><i /></label></header>
+        <label>Delete them after <small>days</small><input v-model.number="cfg.keep_days" type="number" min="1" max="3650" /></label>
+        <ul class="facts">
+          <li>Open them in Attendance records: tick one person, then <b>In</b> / <b>Out</b>.</li>
+          <li>🔒 They show employees' faces: keep them only as long as you need.</li>
+        </ul>
       </section>
     </div>
+
     <div class="wa-actions">
       <button @click="saveCfg">Save bot settings</button>
       <span v-if="cfgMsg" class="ok">{{ cfgMsg }}</span>
+      <span v-if="error" class="err">{{ error }}</span>
     </div>
   </div>
 </template>
@@ -274,14 +261,37 @@ onBeforeUnmount(() => clearInterval(timer))
 code { background: #071a1c; padding: 1px 6px; border-radius: 6px; }
 .wa-table input.time { min-width: 80px; width: 90px; }
 .small { font-size: 13px; }
-.cfg { display: grid; gap: 18px; }
-.cfg h4 { margin: 0 0 8px; }
-.cfg section { border-top: 1px solid var(--line); padding-top: 12px; }
-.cfg .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; margin: 8px 0; }
-.cfg label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
-.cfg label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); font-size: 14px; }
-.cfg label.inline { max-width: 220px; }
-.cfg textarea { background: #071a1c; color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; font: inherit; resize: vertical; max-width: 420px; }
+.cfg-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.cfg-head h3 { margin: 0 0 4px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; margin-top: 14px; }
+.card { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px;
+  background: linear-gradient(180deg, rgba(45,212,191,.05), rgba(45,212,191,0)); transition: opacity .2s; }
+.card.off > :not(header) { opacity: .45; }
+.card header { display: flex; align-items: center; gap: 10px; }
+.card header > div { flex: 1; min-width: 0; }
+.card h4 { margin: 0; font-size: 15px; }
+.card header small { color: var(--muted); font-size: 12px; }
+.ico { width: 36px; height: 36px; flex: none; display: grid; place-items: center; border-radius: 10px; background: rgba(45,212,191,.1); font-size: 18px; }
+.card label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+.card label small { font-size: 11px; opacity: .8; }
+.card input, .card textarea { width: 100%; min-width: 0; }
+.card textarea { background: #071a1c; color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; font: inherit; resize: vertical; }
+.days { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.days span { margin-right: 4px; }
+.day { padding: 5px 10px; min-width: 44px; font-size: 12.5px; border-radius: 999px; background: transparent; color: var(--muted); border: 1px solid var(--line); }
+.day.on { background: rgba(45,212,191,.16); color: #5eead4; border-color: rgba(45,212,191,.55); }
+.times { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; }
+.times label.out { color: #5eead4; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.facts { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--muted); line-height: 1.55; }
+.switch { position: relative; flex: none; width: 42px; height: 24px; cursor: pointer; }
+.switch input { position: absolute; opacity: 0; width: 0; height: 0; }
+.switch i { position: absolute; inset: 0; border-radius: 12px; background: #23393b; transition: background .2s; }
+.switch i::after { content: ''; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%; background: #cbd5e1; transition: transform .2s; }
+.switch input:checked + i { background: #14b8a6; }
+.switch input:checked + i::after { transform: translateX(18px); background: #fff; }
+.switch input:focus-visible + i { outline: 2px solid #5eead4; outline-offset: 2px; }
+@media (max-width: 520px) { .two { grid-template-columns: 1fr; } .cards { grid-template-columns: 1fr; } }
 .nowrap { white-space: nowrap; }
 button.tiny { padding: 4px 10px; font-size: 12px; margin-right: 4px; }
 </style>

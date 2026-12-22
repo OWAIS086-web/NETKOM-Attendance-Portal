@@ -32,13 +32,13 @@ def test_remind_keeps_the_other_time(handler, backend):
 
 
 # ------------------------------------------------------------------ reminders the bot sends
-def test_outbox_only_to_recent_contacts(handler, backend):
+def test_outbox_only_to_saved_or_chatted(handler, backend):
     handler._sleep = lambda s: None
     backend.outbox = {"contact_days": 30, "messages": [
         {"id": 1, "person_id": 7, "phone": PHONE, "text": "check in please"},
-        {"id": 2, "person_id": 8, "phone": "923009999999", "text": "check in please"},   # never wrote to the bot
+        {"id": 2, "person_id": 8, "phone": "923009999999", "text": "check in please"},   # never wrote, not saved
         {"id": 3, "person_id": 9, "phone": "971500000000", "text": "x"}]}                # not authorised
-    handler.state.touch(PHONE)
+    handler.state.touch(PHONE, 1.0)          # chatted once, long ago: still reminded
     sent = []
     assert handler.run_outbox(lambda phone, text: sent.append((phone, text))) == 1
     assert sent == [(PHONE, "check in please")]
@@ -48,6 +48,7 @@ def test_outbox_only_to_recent_contacts(handler, backend):
 def test_outbox_failure_is_retried_later(handler, backend):
     handler._sleep = lambda s: None
     backend.outbox = {"contact_days": 0, "messages": [{"id": 5, "person_id": 7, "phone": PHONE, "text": "x"}]}
+    handler.state.touch(PHONE)              # chatted with the bot once: may be reminded
 
     def broken(phone, text):
         raise RuntimeError("offline")
@@ -203,7 +204,7 @@ def test_screenshot_sample_replies(handler, backend):
     assert handler.handle_text(make_text(handler, "The app keeps crashing on my phone")) == "problem_crash"
     assert handler.handle_text(make_text(handler, "I can't remember my login details")) == "login_requested"
     assert handler.handle_text(make_text(handler, "I'm new. How do I mark attendance?")) == "tutorial"
-    assert "First choice" in handler.replies[-1] and "ConnectsPlus" in handler.replies[-1]   # no picture support
+    assert "First choice" in handler.replies[-1] and "*Connect*" in handler.replies[-1]   # no picture support
     assert handler.handle_text(make_text(handler, "I'm on leave today")) == "leave_requested"
     assert handler.handle_text(make_text(handler, "I can't check in on the app")) == "problem_asked"
 
@@ -282,6 +283,7 @@ def test_reminders_come_with_the_logo(handler, backend):
     backend.outbox = {"contact_days": 0, "messages": [
         {"id": 1, "person_id": 7, "phone": PHONE, "text": "⏰ Hi Ali, your check-in for today is missing."},
         {"id": 2, "person_id": 7, "phone": PHONE, "text": "✅ HR approved your leave."}]}
+    handler.state.touch(PHONE)              # chatted with the bot once: may be reminded
     texts, pics = [], []
     assert handler.run_outbox(lambda p, t: texts.append(t), lambda p, data, cap: pics.append((data, cap))) == 2
     assert pics == [(BANNER.read_bytes(), "⏰ Hi Ali, your check-in for today is missing.")]   # one message: logo + text
@@ -291,8 +293,89 @@ def test_reminders_come_with_the_logo(handler, backend):
 def test_reminder_falls_back_to_text_when_the_picture_fails(handler, backend):
     handler._sleep = lambda s: None
     backend.outbox = {"contact_days": 0, "messages": [{"id": 1, "person_id": 7, "phone": PHONE, "text": "⏰ check in"}]}
+    handler.state.touch(PHONE)              # chatted with the bot once: may be reminded
     texts = []
 
     def broken(phone, data, caption):
         raise RuntimeError("upload failed")
     assert handler.run_outbox(lambda p, t: texts.append(t), broken) == 1 and texts == ["⏰ check in"]
+
+
+def test_hr_request_guide_is_menu_7(handler, tmp_path, monkeypatch):
+    from bot import guide
+    for i in range(5):
+        (tmp_path / f"step {i}.jpeg").write_bytes(JPEG)
+        (tmp_path / f"Hr step {i}.jpeg").write_bytes(JPEG)
+    monkeypatch.setattr(guide, "GUIDE_DIR", tmp_path)
+    assert len(guide.steps("App")) == 5 and len(guide.hr_steps("App")) == 5   # the two guides stay apart
+    for text in ("7", "how do I change my bank details?", "my allowance is missing", "I want to resign",
+                 "overtime query", "how to send HR request"):
+        pics = []
+        m = make_text(handler, text)
+        m.send_image = lambda data, caption: pics.append(caption)
+        assert handler.handle_text(m) == "hr_guide_sent", text
+        assert len(pics) == 5 and "HR Request" in pics[2] and "Grievance" in pics[4]
+    m = make_text(handler, "6")                                   # menu 6 is still the check-in guide
+    pics = []
+    m.send_image = lambda data, caption: pics.append(caption)
+    assert handler.handle_text(m) == "guide_sent" and "CHECK IN" in pics[4]
+
+
+def test_outbox_only_after_they_chatted(handler, backend):
+    handler._sleep = lambda s: None
+    backend.outbox = {"contact_days": 30, "messages": [
+        {"id": 2, "person_id": 8, "phone": "923009999999", "text": "check in please"}]}
+    handler.state.replace_saved_contacts({"923009999999": "Sara Netkom"})        # saved, never wrote
+    sent = []
+    assert handler.run_outbox(lambda phone, text: sent.append((phone, text))) == 0   # not on the chatted list
+    handler.state.save_wa_contact("923009999999", "Sara Netkom", 5.0)            # she wrote (Sync)
+    assert handler.run_outbox(lambda phone, text: sent.append((phone, text))) == 1
+
+
+def test_outbox_reminder_only_once_a_day(handler, backend):
+    handler._sleep = lambda s: None
+    handler.state.touch(PHONE)
+    backend.outbox = {"contact_days": 0, "messages": [
+        {"id": 1, "person_id": 7, "phone": PHONE, "text": "⏰ check in", "kind": "in"},
+        {"id": 2, "person_id": 7, "phone": PHONE, "text": "⏰ check in again", "kind": "in"},
+        {"id": 3, "person_id": 7, "phone": PHONE, "text": "✅ HR approved your leave.", "kind": "notice"}]}
+    sent = []
+    assert handler.run_outbox(lambda p, t: sent.append(t), lambda p, d, c: sent.append(c)) == 2
+    assert sent == ["⏰ check in", "✅ HR approved your leave."]
+
+
+def test_reminder_only_if_the_api_lists_them(handler, backend):
+    from tests.conftest import ApiLists
+    handler._sleep = lambda s: None
+    handler.state.touch(PHONE)
+    handler.connects = ApiLists(not_marked=())          # checked in on Connect (like Bilal): not missing
+    backend.outbox = {"contact_days": 0, "messages": [
+        {"id": 1, "person_id": 7, "phone": PHONE, "text": "⏰ check in", "kind": "in"}]}
+    sent = []
+    assert handler.run_outbox(lambda p, t: sent.append(t), lambda p, d, c: sent.append(c)) == 0
+    assert backend.sent == [{"id": 1, "result": "skipped"}]
+
+
+def test_no_reminder_when_the_api_is_down(handler, backend):
+    handler._sleep = lambda s: None
+    handler.state.touch(PHONE)
+
+    class Down:
+        def lists(self):
+            raise OSError("down")
+    handler.connects = Down()
+    backend.outbox = {"contact_days": 0, "messages": [
+        {"id": 1, "person_id": 7, "phone": PHONE, "text": "⏰ check in", "kind": "in"}]}
+    assert handler.run_outbox(lambda p, t: None, lambda p, d, c: None) == 0
+
+
+def test_outbox_answer_to_an_unregistered_number(handler, backend):
+    handler._sleep = lambda s: None
+    backend.outbox = {"messages": [
+        {"id": -3, "person_id": None, "phone": "923001112233", "text": "✅ Awais, approved.", "kind": "notice",
+         "guest": True}]}
+    sent = []
+    assert handler.run_outbox(lambda p, t: sent.append((p, t))) == 0          # never wrote to the bot: nothing
+    handler.state.touch("923001112233")
+    assert handler.run_outbox(lambda p, t: sent.append((p, t))) == 1
+    assert sent == [("923001112233", "✅ Awais, approved.")]

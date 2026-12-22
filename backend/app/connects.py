@@ -2,8 +2,9 @@
 
 * GET  {CONNECTS_URL}/ResourceAttendance/GetAttendanceReminders
   -> {"success": true, "date": "YYYY-MM-DD",
-      "notMarked":       [{"resourceID", "name", "phoneNumber"}, ...],   # no check-in today
-      "pendingCheckout": [{"resourceID", "name", "phoneNumber"}, ...]}   # checked in, not out
+      "notMarked":       [{"resourceID", "name", "whatsAppNumber"}, ...],   # no check-in today
+      "pendingCheckout": [{"resourceID", "name", "whatsAppNumber"}, ...]}   # checked in, not out
+      (older answers named the number "phoneNumber": both are read)
 * POST {CONNECTS_URL}/ResourceAttendance/MarkAttendance  resourceID=<int>&status=CheckedIn|CheckedOut
 
 People are matched to ConnectsPlus by phone number (the last 9 digits, so 0521234567, +971 52 123 4567 and
@@ -86,12 +87,19 @@ def fetch() -> dict | None:
     def index(rows) -> dict[str, int]:
         out = {}
         for r in rows or []:
-            key = phone_key(str(r.get("phoneNumber") or ""))
+            key = phone_key(str(r.get("whatsAppNumber") or r.get("phoneNumber") or ""))
             if key and r.get("resourceID") is not None:
                 out[key] = int(r["resourceID"])
         return out
+    def listed(rows) -> list[dict]:
+        return [{"resource_id": r.get("resourceID"), "name": str(r.get("name") or "").strip(),
+                 "phone": str(r.get("whatsAppNumber") or r.get("phoneNumber") or "")}
+                for r in rows or [] if isinstance(r, dict)]
     data = {"date": raw.get("date"), "not_marked": index(raw.get("notMarked")),
-            "pending_checkout": index(raw.get("pendingCheckout"))}
+            "pending_checkout": index(raw.get("pendingCheckout")),
+            # the rows as ConnectsPlus sent them (names included), for the Missing attendance page
+            "rows": {"not_marked": listed(raw.get("notMarked")),
+                     "pending_checkout": listed(raw.get("pendingCheckout"))}}
     with _lock:
         _cache.update(at=time.monotonic(), data=data)
     return data

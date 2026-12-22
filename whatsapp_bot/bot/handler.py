@@ -40,7 +40,7 @@ from . import app_reminders, commands, guide, intents, problems, strangers
 from .chatlog import ChatLog
 from .api_client import ApiAuthError, ApiError, AttendanceApi, ImageRejected
 from .config import Config
-from .employees import EmployeeDirectory, mask_phone
+from .employees import Employee, EmployeeDirectory, mask_phone
 from .media import InvalidImage, temp_image, validate_image, validate_video
 from .state import StateStore
 
@@ -49,6 +49,12 @@ log = logging.getLogger(__name__)
 
 def _noop(*_a) -> None:
     return None
+
+
+def _tail(phone: str) -> str:
+    """Last 9 digits: the same person in ConnectsPlus (0521234567) and on WhatsApp (971521234567)."""
+    d = "".join(c for c in (phone or "") if c.isdigit())
+    return d[-9:] if len(d) >= 7 else ""
 
 
 @dataclass
@@ -82,6 +88,7 @@ class IncomingText:
     read: Callable[[], None] = _noop
     typing: Callable[[bool], None] = _noop
     send_image: Callable[[bytes, str], None] | None = None   # (image, caption) to this chat
+    timestamp: float = 0.0          # unix seconds when it was sent (0: unknown)
 
 
 @dataclass
@@ -120,6 +127,14 @@ def banner() -> bytes | None:
     return None
 OUTBOX_MAX_PER_RUN = 40
 OUTBOX_GAP_S = (3.0, 8.0)          # random pause between messages the bot sends first
+# Reminders to people only on the attendance app (only those who wrote to the bot first): small batches, slowly, so
+# WhatsApp does not limit or block the number. All of them are covered, a batch at a time.
+WORK_DAYS = [0, 1, 2, 3, 4, 5]     # Monday to Saturday when the portal does not say (Sunday is off)
+APP_BATCH = 10                     # messages per batch (one batch per outbox run, every 30 s + sending time)
+APP_BATCH_EVERY_S = 0              # no extra wait between batches: ~7-8 messages a minute, 400 people in ~55 min
+APP_GAP_S = (3.0, 6.0)             # random pause between messages in a batch
+CONTACTS_EVERY_S = 1800            # the bot phone's saved contacts are read again every 30 minutes
+APP_BACKOFF_S = 600                # WhatsApp said "too many requests" (429): wait 10 minutes, then go on
 PPE_NAMES = {"helmet": "helmet", "safety_jacket": "safety jacket", "blue_shirt": "blue shirt",
              "safety_shoes": "safety shoes", "safety_gloves": "safety gloves", "safety_glasses": "safety glasses"}
 TURN_PATTERNS = {2: "LEFT ➜ RIGHT", 3: "LEFT ➜ RIGHT ➜ LEFT", 4: "LEFT ➜ RIGHT ➜ LEFT ➜ RIGHT"}
@@ -173,6 +188,11 @@ class AttendanceHandler:
         self._rules: dict[int, tuple[float, dict]] = {}
         self._settings: tuple[float, dict] | None = None
         self.sync_request: str | None = None      # set from the outbox when HR pressed "Sync today"
+        self._app_next = 0.0                      # no app-reminder batch before this time (batches / backoff)
+        self._lookup = None                       # lookup(phones) -> {phone: on WhatsApp?}, from the adapter
+        self._on_wa: dict[str, tuple[str, bool]] = {}   # phone -> (day, on WhatsApp?), looked up once a day
+        self._senders_day = ""
+        self._contacts_next = 0.0                 # the bot phone's contacts are read again after this time                    # day the numbers that wrote to the bot were read from the portal
 
     def bot_settings(self) -> dict:
         """Portal settings for the bot (watched groups...), cached for SETTINGS_TTL_S."""
@@ -190,6 +210,9 @@ class AttendanceHandler:
         """The employee's site rules from the backend, cached for RULES_TTL_S. If the backend
         cannot be asked, fall back to REQUIRE_LIVENESS (video) / photo."""
         pid = employee.person_id
+        if not pid:
+            return {"proof": "video" if self.cfg.require_liveness else "photo", "ppe_required": [],
+                    "group_photos": False, "needs_location": False}
         hit = self._rules.get(pid)
         if hit and self._now() - hit[0] < RULES_TTL_S:
             return hit[1]
@@ -258,17 +281,49 @@ class AttendanceHandler:
             return "duplicate"
         phone = msg.sender_phone or ""
         self.chatlog.record(phone, "in", msg.text)
+        if self._old(msg):                     # sent while the bot was off: on the Chats page, no answer
+            self.state.touch(phone)
+            return "old"
         self.employees.reload_if_changed()
         employee = self.employees.lookup(phone) if phone else None
         if employee is None:
-            log.warning("text from unauthorized sender %s", mask_phone(phone) if phone else "unknown")
-            self._not_employee(msg, phone)
-            return "unauthorized"
+            if not (self.cfg.reply_to_unauthorized and phone):
+                self.state.touch(phone)
+                return "unauthorized"
+            employee = self._guest(phone)      # not on the employee list: the same conversation as everyone
         self.state.touch(phone)
         if not self._text_allowed(phone):
             return "rate_limited"
         self._safe(msg.read)
         return self._converse(msg, phone, employee)
+
+    def _old(self, msg) -> bool:
+        """Sent more than MAX_MESSAGE_AGE_S ago (it arrived late, e.g. while the bot was off or restarting):
+        the bot never answers it, so nobody gets a reply hours after they wrote."""
+        ts = getattr(msg, "timestamp", 0) or 0
+        old = bool(ts) and self._now() - ts > self.cfg.max_message_age_s
+        if old:
+            log.info("old message from %s (%d min ago) not answered",
+                     mask_phone(msg.sender_phone or "") or "unknown", (self._now() - ts) // 60)
+        return old
+
+    def _guest(self, phone: str) -> Employee:
+        """Someone not on the employee list: person_id 0, named as saved on the bot phone."""
+        return Employee(phone=phone, person_id=0, name=(self.state.saved_contact(phone) or "").strip())
+
+    def _for_hr(self, msg, employee, what: str, kind: str = "problem", note: str | None = None) -> str:
+        """A guest asked for something only HR can do for them (leave, help, login): it goes on the portal's
+        Requests page with their number and name, and HR gets back to them."""
+        first = (employee.name or "").split()[:1]
+        text = note if note is not None else (getattr(msg, "text", "") or "").strip()
+        try:
+            self.api.guest_request(employee.phone, employee.name or "", kind,
+                                   None if text in intents.CHOICES else text)
+        except Exception as exc:   # noqa: BLE001  (HR still sees the chat)
+            log.warning("could not save the request from %s: %s", mask_phone(employee.phone), str(exc)[:120])
+        self._say(msg, f"📨 Thank you{', ' + first[0] if first else ''}! I have noted your {what}. "
+                       "*HR* can read this chat and will get back to you here.")
+        return "noted_for_hr"
 
     # Free-form chat: understood with bot/intents.py; no keywords or menus are required.
     def _converse(self, msg: IncomingText, phone: str, employee) -> str:
@@ -324,11 +379,14 @@ class AttendanceHandler:
         if intent is None:
             if topic == "clarify":   # already asked once: do not loop
                 self.state.clear_convo(phone)
-                self._say(msg, f"Sorry {first}, I still could not understand. To mark attendance just send your "
-                               f"{self._what(employee)}. For anything else please contact HR.")
+                self._say(msg, f"🙏 Sorry {first}, I still couldn't understand. You can reply with a *number* from the "
+                               f"menu (for example *1* to mark attendance), or just send your {self._what(employee)} "
+                               "to check in. For anything else, please contact HR.")
                 return "unclear"
             self.state.set_convo(phone, "clarify")
-            self._say(msg, intents.CLARIFY)
+            self._say(msg, f"🤔 Sorry {first}, I didn't quite get that. I'm *{self.bot_name()}*, the AI assistant for "
+                           f"{strangers.COMPANY} employees: I help with attendance and the *{self._app()}* app.\n\n"
+                           "Here's what I can do for you:\n\n" + intents.MENU)
             return "clarify"
         if topic == "clarify":
             self.state.clear_convo(phone)
@@ -357,11 +415,16 @@ class AttendanceHandler:
             return "tutorial"
         if intent == intents.GUIDE:
             return self._send_guide(msg, phone, rules)
+        if intent == intents.HR_GUIDE:
+            return self._send_hr_guide(msg)
         if intent == intents.REMIND:
             return self._remind(msg, employee)
         if intent == intents.THANKS:
             self._say(msg, f"👍 You're welcome, {first}! Anything else I can help with?")
             return "thanks"
+        if intent == intents.CHAT:
+            self._say(msg, self._chat(intents.chat_kind(text), first))
+            return "small_talk"
         if intent == intents.NO:
             self._say(msg, "👍 OK. Message me any time if you need something.")
             return "ok"
@@ -375,11 +438,20 @@ class AttendanceHandler:
         if intent == intents.GREETING:
             salam = any(w in intents.normalise(text) for w in ("salam", "aoa", "assalam"))
             hello = "Wa Alaikum Assalam" if salam else "Hello"
-            text = (f"👋 {hello} *{first}*! I'm *{self.bot_name()}*.\n"
+            text = (f"👋 {hello} *{first}*! I'm *{self.bot_name()}*, the AI assistant for {strangers.COMPANY} employees.\n"
                     "How are you doing today? 😊\n\nHow can I help you?\n\n" + intents.MENU)
             if not self._send_logo(msg, text):
                 self._say(msg, text)
             return "greeted"
+        lists = self._api_missing()            # attendance: what ConnectsPlus shows for them right now
+        if lists is not None and _tail(phone) not in lists["in"]:
+            if _tail(phone) in lists["out"]:
+                self._say(msg, f"✅ {first}, you are already *checked in* on *{self._app()}* today. "
+                               "Please remember to *check out* before you leave.")
+                return "already_checked_in"
+            self._say(msg, f"✅ {first}, you are already marked *present* today on *{self._app()}*. "
+                           "Nothing more to do.")
+            return "already_present"
         self._say(msg, f"📲 Please check in on the *{self._app()}* app first.\n\n"   # attendance
                        "Problem with the app or phone? Then check in here instead:\n\n" + self._how(phone, rules))
         return "prompted"
@@ -420,7 +492,7 @@ class AttendanceHandler:
         return (self.bot_settings().get("bot_name") or "Rehnuma").strip()
 
     def _app(self) -> str:
-        return (self.bot_settings().get("app_name") or "ConnectsPlus").strip()
+        return (self.bot_settings().get("app_name") or "Connect").strip()
 
     def _here(self, phone: str, rules: dict) -> str:
         """The backup: how to check in on WhatsApp (the instructions the welcome message gives)."""
@@ -433,6 +505,8 @@ class AttendanceHandler:
         A problem the bot cannot fix (or does not recognise, when forward_unknown) goes to HR."""
         rules = self.rules_for(employee)
         kind = problems.match(text)
+        if (kind is None or kind in problems.FORWARD) and not employee.person_id:
+            return self._for_hr(msg, employee, "problem")
         if kind is None or kind in problems.FORWARD:
             try:
                 self.api.request_help(employee.person_id, "problem", text[:300])
@@ -460,6 +534,8 @@ class AttendanceHandler:
             return "problem_fixed"
         label = {"crash": "app crashing", "install": "installing the app", "internet": "internet",
                  "location": "location / GPS", "face": "face / camera", "phone": "phone"}.get(kind, kind)
+        if not employee.person_id:
+            return self._for_hr(msg, employee, "problem")
         try:
             self.api.request_help(employee.person_id, "problem", f"[{label}, fix steps did not help] {text}"[:300])
         except ApiError:
@@ -473,6 +549,8 @@ class AttendanceHandler:
         return "problem_forwarded"
 
     def _app_checked_in(self, msg, employee) -> str:
+        if not employee.person_id:
+            return self._for_hr(msg, employee, "message", "app_checkin")
         app = self._app()
         first = (employee.name or 'there').split()[0]
         try:
@@ -506,6 +584,12 @@ class AttendanceHandler:
                 else "send a clear *photo* of yourself" + (" in full PPE." if rules.get("ppe_required") else "."))
 
     def _send_leave(self, msg, phone: str, employee, parsed: dict) -> str:
+        if not employee.person_id:
+            self.state.clear_convo(phone)
+            s, e = parsed["start"], parsed["end"]
+            when = s.strftime("%a %d %b") + ("" if e == s else f" to {e.strftime('%a %d %b')}")
+            return self._for_hr(msg, employee, "leave request", "leave",
+                                f"{when} ({parsed['kind']}){': ' + parsed['note'] if parsed.get('note') else ''}")
         try:
             self.api.request_leave(employee.person_id, parsed["start"].isoformat(), parsed["end"].isoformat(),
                                    parsed["kind"], parsed["note"])
@@ -526,6 +610,8 @@ class AttendanceHandler:
         return "leave_requested"
 
     def _forgot_login(self, msg, employee) -> str:
+        if not employee.person_id:
+            return self._for_hr(msg, employee, "login problem", "login")
         try:
             note = (msg.text or "").strip()
             res = self.api.request_help(employee.person_id, "login",
@@ -580,6 +666,54 @@ class AttendanceHandler:
                          "*forgot login*.")
         return "guide_sent"
 
+    _HR_STEPS = ("1️⃣ Open the *{app}* app (the red *Connects* icon) and wait for it to load.\n"
+                 "2️⃣ Tap *Work* at the bottom, then *HR Request*.\n"
+                 "3️⃣ Choose the request type: *Change Bank Details*, *Delay Deduction*, *Deduction Refund*, "
+                 "*Missed Allowance*, *Add Mobile Allowance*, *Overtime Query*, *Resignation Notice*, "
+                 "*Highlight Achievement* or *Grievance*.\n"
+                 "4️⃣ Fill in the form and submit. Your past requests are under the 🕘 icon at the top right.")
+
+    def _chat(self, kind: str, first: str) -> str:
+        """Friendly answers to small talk; always back to what the bot can help with."""
+        bot, company, app = self.bot_name(), strangers.COMPANY, self._app()
+        if kind == "love":
+            return (f"😊 That's very kind of you, {first}! I'm *{bot}*, the AI assistant for {company} employees, "
+                    f"so I'll keep it professional 🙂 I'm always here to help with your attendance and the *{app}* "
+                    "app. Anything I can do for you today?")
+        if kind == "who":
+            return (f"🤖 I'm *{bot}*, the AI assistant for {company} employees. I can help you:\n\n"
+                    f"• check in when the *{app}* app or your phone has a problem\n"
+                    "• report an attendance problem or a forgotten login\n"
+                    "• send a leave request to HR\n"
+                    f"• learn the *{app}* app step by step (attendance and HR requests)\n\n"
+                    "Just tell me what you need, or type *menu*.")
+        if kind == "bye":
+            return f"👋 Take care, {first}! Message me any time you need help."
+        if kind == "laugh":
+            return f"😄 Glad to make you smile, {first}! Anything I can help with?"
+        return f"😊 Thank you, {first}! Happy to help. Anything else I can do for you?"
+
+    def _send_hr_guide(self, msg) -> str:
+        """Step-by-step screenshots of sending an HR request on the app."""
+        app = self._app()
+        pics = guide.hr_steps(app) if msg.send_image else []
+        if not pics:
+            self._say(msg, f"📝 *How to send an HR request on {app}*\n\n" + self._HR_STEPS.format(app=app))
+            return "hr_guide_text"
+        self._say(msg, f"📝 *How to send an HR request on {app}* ({len(pics)} steps). Pictures are coming:")
+        for data, caption in pics:
+            try:
+                self._throttle()
+                msg.send_image(data, caption)
+                self.chatlog.record(msg.sender_phone, "out", caption, "image", media=data)
+            except Exception:
+                log.exception("could not send an HR guide picture")
+                self._say(msg, self._HR_STEPS.format(app=app))
+                return "hr_guide_text"
+        self._say(msg, "That's it 👍 HR will reply to your request on the app.\n\n"
+                       "Any other question? Just ask me, e.g. *I am on leave*, *app not working*, *forgot login*.")
+        return "hr_guide_sent"
+
     def _backup_steps(self, rules: dict) -> str:
         if rules.get("proof") == "video":
             step = "2️⃣ I reply with how to turn your head. Record a short *video selfie* doing that.\n"
@@ -612,6 +746,8 @@ class AttendanceHandler:
                 f"• checked in on {self._app()} ➜ I stop the reminders for today\n"
                 "• forgot your login ➜ I ask the HR Manager\n"
                 f"• *6* ➜ step-by-step pictures of checking in on {self._app()}\n"
+                f"• *7* ➜ how to send an HR request on {self._app()} (bank details, allowance, overtime, "
+                "resignation, grievance ...)\n"
                 "• *remind 07:30* ➜ your own reminder time")
 
     def leave_followups(self, send: Callable[[str, str], None]) -> int:
@@ -640,6 +776,8 @@ class AttendanceHandler:
         if isinstance(cmd, str):
             self._say(msg, cmd)
             return "remind_help"
+        if not employee.person_id:
+            return self._for_hr(msg, employee, "reminder request", "reminder")
         try:
             cur = self.api.reminders(employee.person_id)
             if cmd is not None:
@@ -659,6 +797,7 @@ class AttendanceHandler:
     def _not_employee(self, msg, phone: str) -> None:
         """A number that is not on the employee list: answer what they asked (strangers.py), every message,
         within the per-number reply limit (MAX_TEXT_REPLIES_PER_HOUR)."""
+        self.state.touch(phone)          # wrote to the bot: may get ConnectsPlus reminders (see _app_send)
         if not (self.cfg.reply_to_unauthorized and phone) or not self._text_allowed(phone):
             return
         cfg = self.bot_settings()
@@ -685,10 +824,14 @@ class AttendanceHandler:
             return "duplicate"
         phone = msg.sender_phone or ""
         self.chatlog.record(phone, "in", f"{msg.lat:.5f},{msg.lon:.5f}", "location")
+        if self._old(msg):
+            self.state.touch(phone)
+            return "old"
         self.employees.reload_if_changed()
         employee = self.employees.lookup(phone) if phone else None
         if employee is None:
             log.warning("location from unauthorized sender %s", mask_phone(phone) if phone else "unknown")
+            self.state.touch(phone)
             return "unauthorized"
         self.state.touch(phone)
         self._safe(msg.read)
@@ -719,6 +862,10 @@ class AttendanceHandler:
         status = "error"
         phone = msg.sender_phone or ""
         self.chatlog.record(phone, "in", msg.caption, "video" if msg.is_video else "photo", ref=msg.msg_id, hold=True)
+        if self._old(msg):                     # sent while the bot was off: no check-in, no answer
+            self.state.touch(phone)
+            self.state.finish_message(msg.msg_id, phone, "old")
+            return "old"
         try:
             status = self._process(msg, phone)
         except Exception:
@@ -881,7 +1028,9 @@ class AttendanceHandler:
         return remind
 
     def run_outbox(self, send: Callable[[str, str], None],
-                   send_image: Callable[[str, bytes, str], None] | None = None) -> int:
+                   send_image: Callable[[str, bytes, str], None] | None = None,
+                   lookup: Callable[[list[str]], dict[str, bool]] | None = None,
+                   send_bulk: Callable[[str, str], None] | None = None) -> int:
         """Send due reminders, HR decisions and leave follow-ups. send(phone, text); with send_image(phone, image,
         caption), every reminder comes with the logo. Only to employees who wrote to
         the bot within contact_days (writing first to someone who never did is what gets numbers
@@ -902,24 +1051,40 @@ class AttendanceHandler:
             log.warning("could not read the outbox: %s", exc)
             return 0
         self.sync_request = box.get("sync_request")
-        days = int(box.get("contact_days") or 0)
         done, sent = [], 0
         self.employees.reload_if_changed()
+        missing = self._api_missing() if any(m.get("kind") in ("in", "out") or str(m.get("text", "")).startswith("⏰")
+                                            for m in box.get("messages") or []) else None
         for m in (box.get("messages") or [])[:OUTBOX_MAX_PER_RUN]:
             phone = m.get("phone") or ""
-            last = self.state.last_contact(phone)
-            if self.employees.lookup(phone) is None or (days and (last is None or self._now() - last > days * 86400)):
-                done.append({"id": m["id"], "result": "skipped"})
+            # Only numbers saved on the bot phone or people who chatted with the bot at least once (never a
+            # stranger: that is what gets a WhatsApp number banned). contact_days no longer limits them.
+            known = self.state.chatted(phone)         # only people who chatted with the bot (Saved contacts page)
+            kind = m.get("kind") or ("in" if str(m.get("text", "")).startswith("⏰") and "check out" not in
+                                      str(m.get("text", "")) else "out" if str(m.get("text", "")).startswith("⏰")
+                                      else None)
+            once = self._once_key(kind, phone)
+            # A reminder follows only the ConnectsPlus API: check-in only if it lists the person as not checked in,
+            # check-out only if it lists them as checked in and not out. ConnectsPlus unreachable: no reminder.
+            api_ok = kind not in ("in", "out") or (missing is not None and _tail(phone) in missing[kind])
+            if ((self.employees.lookup(phone) is None and not m.get("guest")) or not known or not api_ok
+                    or (once and self.state.app_sent(once))):
+                done.append({"id": m["id"], "result": "skipped"})    # (or already reminded today)
                 continue
             if sent:
                 self._sleep(random.uniform(*OUTBOX_GAP_S))
             try:
                 self._throttle()
                 (remind if m["text"].startswith("⏰") else send)(phone, m["text"])   # reminders: with the logo
-            except Exception:
+            except Exception as exc:   # noqa: BLE001
+                done.append({"id": m["id"], "result": "failed"})      # failed: the portal offers it again
+                if self._offline(exc) or self._rate_limited(exc):
+                    log.warning("WhatsApp is not sending now (%s): the rest waits for the next run", str(exc)[:80])
+                    break
                 log.exception("could not send a reminder to %s", mask_phone(phone))
-                done.append({"id": m["id"], "result": "failed"})
                 continue
+            if once:
+                self.state.mark_app_sent(once)
             sent += 1
             done.append({"id": m["id"], "result": "sent"})
         if done:
@@ -928,7 +1093,13 @@ class AttendanceHandler:
             except ApiError as exc:
                 log.warning("could not report sent reminders: %s", exc)
         sent += self.leave_followups(remind)
-        sent += self.app_reminders(remind, OUTBOX_MAX_PER_RUN - sent)
+        self._lookup = lookup or self._lookup
+        bulk_raw = send_bulk or plain
+
+        def bulk(phone: str, text: str) -> None:       # app reminders: plain text, no logo or typing pause
+            bulk_raw(phone, text)
+            self.chatlog.record(phone, "out", text)
+        sent += self.app_reminders(bulk, OUTBOX_MAX_PER_RUN - sent)
         if sent:
             log.info("sent %d reminder/notice message(s)", sent)
         return sent
@@ -940,54 +1111,264 @@ class AttendanceHandler:
         if self.connects is None or limit <= 0 or not cfg.get("reminders", True) or not cfg.get("app_reminders"):
             return 0
         now = datetime.fromtimestamp(self._now())
+        if now.weekday() not in (cfg.get("work_days") or WORK_DAYS):
+            return 0                       # an off day (Sunday): no reminders
         window = int(cfg.get("window_min") or 180)
         if app_reminders.checkout_due(now, cfg.get("check_out") or "17:00", window):
             return self._app_send(send, limit, f"{now.date()}:out", self.connects.pending_checkout,
-                                  lambda p, app: app_reminders.checkout_text(str(p.get("name") or ""), app), "check-out")
+                                  lambda p, app: app_reminders.checkout_text(str(p.get("name") or ""), app), "check-out",
+                                  "out")
         rounds = sorted(cfg.get("reminder_times") or [])[:max(1, int(cfg.get("app_reminder_rounds") or 1))]
         due = app_reminders.due_round(now, rounds, window)
         if due is None:
             return 0
         i, count, t = due
         return self._app_send(send, limit, f"{now.date()}:{t.strftime('%H%M')}", self.connects.not_marked,
-                              lambda p, app: app_reminders.text(str(p.get("name") or ""), app, i, count),
+                              lambda p, app: app_reminders.text(str(p.get("name") or ""), app, i, count, t),
                               f"check-in round {i + 1}/{count}")
 
-    def _app_send(self, send, limit: int, round_key: str, fetch, make_text, what: str) -> int:
-        """Send make_text(person, app) once to each person fetch() returns who is not on the bot's employee list."""
+    def _api_missing(self) -> dict[str, set[str]] | None:
+        """{"in": phones ConnectsPlus lists as not checked in, "out": ... as checked in, not out} (last 9 digits),
+        or None when ConnectsPlus is off or cannot be reached."""
+        if self.connects is None:
+            return None
+        try:
+            not_marked, pending = self.connects.lists()
+        except Exception as exc:   # noqa: BLE001
+            log.warning("ConnectsPlus unreachable: reminders wait (%s)", str(exc)[:80])
+            return None
+        return {"in": {_tail(app_reminders.person_phone(p)) for p in not_marked} - {""},
+                "out": {_tail(app_reminders.person_phone(p)) for p in pending} - {""}}
+
+    def _once_key(self, kind: str | None, phone: str) -> str | None:
+        """Each person gets at most one check-in ("in") and one check-out ("out") reminder a day, whichever way
+        it is sent (portal reminder, ConnectsPlus reminder, or a send HR asked for)."""
+        if kind not in ("in", "out") or not phone:
+            return None
+        return f"{datetime.fromtimestamp(self._now()).date()}:{kind}:{phone}"
+
+    def send_checkout_now(self, send: Callable[[str, str], None]) -> list[str]:
+        """HR asked for it once: the check-out reminder to everyone ConnectsPlus lists as checked in but not
+        checked out (see _send_now)."""
+        return self._send_now(send, "out")
+
+    def send_checkin_now(self, send: Callable[[str, str], None]) -> list[str]:
+        """HR asked for it once: the "check-in is missing" reminder to everyone ConnectsPlus lists as not
+        checked in (see _send_now)."""
+        return self._send_now(send, "in")
+
+    def _send_now(self, send: Callable[[str, str], None], kind: str) -> list[str]:
+        """One reminder now to the people on a ConnectsPlus list (kind "out": pendingCheckout, "in": notMarked)
+        whose number is saved on the bot phone (or who wrote to the bot). Nobody else. Each person at most once
+        a day per kind (the scheduled rounds skip them). Returns the numbers sent to."""
+        what = "check-out" if kind == "out" else "check-in"
+        if self.connects is None:
+            return []
+        try:
+            people = self.connects.pending_checkout() if kind == "out" else self.connects.not_marked()
+        except Exception as exc:   # noqa: BLE001
+            log.warning("%s now: could not read ConnectsPlus: %s", what, exc)
+            return []
+        app = (self.bot_settings().get("app_name") or "Connect").strip()
+        day = datetime.fromtimestamp(self._now()).date()
+        done = []
+        for p in people:
+            phone = app_reminders.intl_phone(app_reminders.person_phone(p), self.cfg.default_country_code)
+            key = f"{day}:{kind}:{phone}"          # the same "once a day" mark as every other reminder
+            if (not phone or phone in done or self.state.app_sent(key)
+                    or not self.state.chatted(phone)):
+                continue
+            name = str(p.get("name") or "")
+            text = app_reminders.checkout_text(name, app) if kind == "out" else app_reminders.text(name, app, 1, 2)
+            if done:
+                self._sleep(random.uniform(*APP_GAP_S))
+            try:
+                self._throttle()
+                send(phone, text)
+            except Exception as exc:   # noqa: BLE001
+                log.warning("%s now: could not send to %s: %s", what, mask_phone(phone), str(exc)[:120])
+                continue
+            self.state.mark_app_sent(key)
+            self.chatlog.record(phone, "out", text)
+            done.append(phone)
+        log.info("%s now: sent to %d of %d people", what, len(done), len(people))
+        return done
+
+    def load_phone_contacts(self, fetch: Callable[[], dict[str, str]]) -> int:
+        """Read the contacts HR saved on the bot phone ({phone: name}, every CONTACTS_EVERY_S): ConnectsPlus
+        reminders go only to them and to people who wrote to the bot. Returns how many there are."""
+        if self._now() < self._contacts_next:
+            return -1
+        self._contacts_next = self._now() + CONTACTS_EVERY_S
+        try:
+            found = fetch()
+        except Exception as exc:   # noqa: BLE001  (keep the last list)
+            log.warning("could not read the bot phone's contacts: %s", str(exc)[:160])
+            return -1
+        if not found:
+            return 0                       # contacts not synced yet: keep the last list
+        self.state.replace_saved_contacts(found)
+        log.info("bot phone contacts: %d saved number(s)", len(found))
+        try:
+            items = {p: {"phone": p, "name": n, "at": ts, "chatted": True, "saved": False}
+                     for p, n, ts in self.state.wa_contacts()}                                         # chats
+            for p, n in found.items():                                                                 # saved
+                old = items.get(p) or {"at": self._now(), "chatted": False}
+                items[p] = {**old, "phone": p, "name": n, "saved": True}
+            self.api.save_contacts(list(items.values()), replace=True)       # the whole list, fresh
+        except Exception as exc:   # noqa: BLE001
+            log.warning("could not send the bot phone's contacts to the portal: %s", str(exc)[:120])
+        return len(found)
+
+    def contacts_sync_requested(self) -> bool:
+        try:
+            return bool(self.api.contacts_sync().get("pending"))
+        except Exception:   # noqa: BLE001  (an older portal, or it is down)
+            return False
+
+    def sync_contacts(self, fetch_saved: Callable[[], dict[str, str]],
+                      fetch_chats: Callable[[], list[tuple[str, str, float]]]) -> tuple[int, int]:
+        """HR pressed Sync: read WhatsApp now, the bot phone's saved contacts and everyone who wrote to the bot,
+        and send the whole list to the portal. Returns (saved, chatted)."""
+        chats = []
+        try:
+            chats = fetch_chats()
+        except Exception as exc:   # noqa: BLE001
+            log.warning("sync: could not read the chats: %s", str(exc)[:120])
+        for phone, name, ts in chats:
+            self.state.save_wa_contact(phone, name, ts)
+        self._contacts_next = 0.0                       # read the saved contacts now, then send the whole list
+        saved = max(self.load_phone_contacts(fetch_saved), 0)
+        note = f"{len(chats)} people who chatted with the bot, {saved} numbers saved on the phone"
+        log.info("contacts sync: %s", note)
+        try:
+            self.api.contacts_sync_done(note)
+        except Exception as exc:   # noqa: BLE001
+            log.warning("could not report the contacts sync: %s", str(exc)[:120])
+        return saved, len(chats)
+
+    def remember_contacts(self, found: list[tuple[str, str, float]]) -> None:
+        """Private chats read from WhatsApp after the QR scan (wa_adapter.history_contacts): keep each number and
+        name (they may now get ConnectsPlus reminders) and send them to the portal."""
+        for phone, name, ts in found:
+            self.state.save_wa_contact(phone, name, ts)
+        log.info("WhatsApp chats: %d people who wrote to the bot remembered", len(found))
+        try:
+            self.api.save_contacts([{"phone": p, "name": n, "at": ts, "chatted": True} for p, n, ts in found])
+        except Exception as exc:   # noqa: BLE001  (kept in the bot either way)
+            log.warning("could not send WhatsApp contacts to the portal: %s", str(exc)[:120])
+
+    def _load_senders(self) -> None:
+        """Once a day, remember every number that ever wrote to the bot (the portal's chat history), so people
+        who wrote before the bot kept track of it still get their reminders."""
+        today = datetime.fromtimestamp(self._now()).date().isoformat()
+        if self._senders_day == today:
+            return
+        try:
+            phones = self.api.chat_senders()
+        except Exception as exc:   # noqa: BLE001  (the bot's own record still works)
+            log.warning("could not read who wrote to the bot from the portal: %s", str(exc)[:120])
+            return
+        for p in phones:
+            if self.state.last_contact(p) is None:
+                self.state.touch(p, 1.0)          # wrote at some time (exact time unknown)
+        self._senders_day = today
+
+    def _check_numbers(self, phones: list[str]) -> dict[str, bool]:
+        """{phone: on WhatsApp?}: looked up in bulk once a day (a few requests for hundreds of numbers),
+        so sending needs no lookup per message. {} for unknown numbers when the lookup is not possible."""
+        today = datetime.fromtimestamp(self._now()).date().isoformat()
+        new = [p for p in phones if self._on_wa.get(p, ("",))[0] != today]
+        if new and self._lookup is not None:
+            try:
+                found = self._lookup(new)
+                for p in new:
+                    if p in found:
+                        self._on_wa[p] = (today, found[p])
+                log.info("looked up %d number(s) on WhatsApp: %d not on WhatsApp", len(new),
+                         sum(1 for p in new if found.get(p) is False))
+            except Exception as exc:   # noqa: BLE001  (only a speed-up: send without it)
+                log.warning("bulk number lookup failed: %s", str(exc)[:120])
+                if self._rate_limited(exc):
+                    self._app_next = self._now() + APP_BACKOFF_S
+        wanted = set(phones)
+        return {p: v for p, (day, v) in self._on_wa.items() if day == today and p in wanted}
+
+    @staticmethod
+    def _offline(exc: Exception) -> bool:
+        """The bot itself cannot send (not connected / logged out), so it is nobody's number at fault."""
+        t = str(exc).lower()
+        return any(w in t for w in ("not connected", "websocket", "device jid", "logged out", "not logged in",
+                                    "connection closed", "no session", "timed out", "timeout"))
+
+    @staticmethod
+    def _rate_limited(exc: Exception) -> bool:
+        text = str(exc).lower()
+        return "429" in text or "rate" in text and "limit" in text or "too many" in text
+
+    def _app_send(self, send, limit: int, round_key: str, fetch, make_text, what: str, kind: str = "in") -> int:
+        """Send make_text(person, app) once to each person fetch() returns who is not on the bot's employee list,
+        APP_BATCH at a time (one batch every APP_BATCH_EVERY_S) until everyone is covered. When WhatsApp limits
+        the number (429) the batch stops and the rest are tried again after APP_BACKOFF_S."""
         done_key = f"{round_key}:done"
-        if self.state.app_sent(done_key):
+        if self.state.app_sent(done_key) or self._now() < self._app_next:
             return 0
+        limit = min(limit, APP_BATCH)
         try:
             people = fetch()
         except Exception as exc:   # noqa: BLE001  (ConnectsPlus down: try again next minute)
             log.warning("could not read ConnectsPlus: %s", exc)
             return 0
-        app = (self.bot_settings().get("app_name") or "ConnectsPlus").strip()
+        app = (self.bot_settings().get("app_name") or "Connect").strip()
         self.employees.reload_if_changed()
-        sent, left = 0, False
+        self._load_senders()
+        todo = []
         for p in people:
-            phone = app_reminders.intl_phone(str(p.get("phoneNumber") or ""), self.cfg.default_country_code)
-            if not phone or self.employees.lookup(phone) is not None:   # bad number / the portal reminds them
-                continue
+            phone = app_reminders.intl_phone(app_reminders.person_phone(p), self.cfg.default_country_code)
+            known = self.state.chatted(phone)         # only people who chatted with the bot (Saved contacts page)
+            if (phone and self.employees.lookup(phone) is None and known
+                    and not self.state.app_sent(f"{round_key}:{phone}")
+                    and not self.state.app_sent(self._once_key(kind, phone))):
+                todo.append((p, phone))
+            # Left out: bad numbers, people the portal reminds, and numbers that are neither saved in the bot phone's
+            # contacts (load_phone_contacts) nor wrote to it: messages to unknown numbers get it banned.
+        on_wa = self._check_numbers([ph for _, ph in todo])
+        if self._now() < self._app_next:         # the lookup was limited (429): wait, then go on
+            return 0
+        sent, left = 0, False
+        for p, phone in todo:
             key = f"{round_key}:{phone}"
-            if self.state.app_sent(key):
+            if on_wa.get(phone) is False:        # not on WhatsApp: nothing to send, ever
+                self.state.mark_app_sent(key)
                 continue
             if sent >= limit:
                 left = True
                 break
             if sent:
-                self._sleep(random.uniform(*OUTBOX_GAP_S))
+                self._sleep(random.uniform(*APP_GAP_S))
             try:
                 self._throttle()
                 send(phone, make_text(p, app))
-            except Exception:
-                log.exception("could not send a ConnectsPlus reminder to %s", mask_phone(phone))
-            self.state.mark_app_sent(key)       # sent or failed: never twice in one round
+            except Exception as exc:   # noqa: BLE001
+                if self._rate_limited(exc):        # not this person's fault: try them again after a pause
+                    log.warning("WhatsApp is limiting the number (too many requests): pausing %s reminders for "
+                                "%d min", what, APP_BACKOFF_S // 60)
+                    self._app_next = self._now() + APP_BACKOFF_S
+                    log.info("app %s reminders: %d sent in this batch, paused", what, sent)
+                    return sent
+                if self._offline(exc):             # the bot is not connected: nobody is marked, retry in a minute
+                    log.warning("WhatsApp is not connected: app %s reminders wait (%d sent)", what, sent)
+                    self._app_next = self._now() + 60
+                    return sent
+                log.warning("could not send an app reminder to %s: %s", mask_phone(phone), str(exc)[:120])
+            self.state.mark_app_sent(key)       # sent, or this number cannot get it: never twice in one round
+            self.state.mark_app_sent(self._once_key(kind, phone))
             sent += 1
-        if not left:
+        if left:
+            self._app_next = self._now() + APP_BATCH_EVERY_S
+        else:
             self.state.mark_app_sent(done_key)
-        log.info("ConnectsPlus %s reminders: %d message(s)", what, sent)
+        log.info("app %s reminders: %d message(s)%s", what, sent, ", more in the next batch" if left else ", all done")
         return sent
 
     def _submit(self, msg, phone: str, employee, item: _Pending) -> str:

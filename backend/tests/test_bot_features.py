@@ -61,7 +61,7 @@ def test_check_in_reminder_only_when_due_and_not_checked_in(db, people):
     assert keys(db) == [f"in:{ali.id}"]                            # Sara is in; Nob has no WhatsApp
     botapi.queue_reminders(db, datetime.combine(MON, time(8, 30)))
     assert db.query(BotMessage).count() == 1                       # once per round
-    assert "check-in for today is missing" in db.query(BotMessage).one().text
+    assert "as you start your day" in db.query(BotMessage).one().text             # the first round asks to check in
 
 
 def test_reminder_rounds_stop_once_checked_in(db, people, monkeypatch):
@@ -69,7 +69,7 @@ def test_reminder_rounds_stop_once_checked_in(db, people, monkeypatch):
     for hh in (8, 9, 10):
         botapi.queue_reminders(db, datetime.combine(MON, time(hh, 2)))
     assert keys(db).count(f"in:{ali.id}") == 3 and keys(db).count(f"in:{sara.id}") == 3
-    assert "Reminder 3 of 4" in db.query(BotMessage).filter(BotMessage.key.endswith(":1000")).first().text
+    assert "check-in is missing" in db.query(BotMessage).filter(BotMessage.key.endswith(":1000")).first().text
     W.record_scan(db, ali.id, "WA", when=datetime.combine(MON, time(10, 30)))
     botapi.queue_reminders(db, datetime.combine(MON, time(11, 1)))
     assert keys(db).count(f"in:{ali.id}") == 3 and keys(db).count(f"in:{sara.id}") == 4
@@ -108,9 +108,11 @@ def test_own_times_and_off_every_day(db, people):
     assert keys(db) == []
     botapi.queue_reminders(db, datetime.combine(MON, time(9, 31)))
     assert keys(db) == [f"in:{ali.id}"]
-    sun = MON + timedelta(days=6)
-    botapi.queue_reminders(db, datetime.combine(sun, time(10)))
-    assert keys(db).count(f"in:{ali.id}") == 2                     # no shifts or holidays: every day
+    sat = MON + timedelta(days=5)
+    botapi.queue_reminders(db, datetime.combine(sat, time(10)))
+    assert keys(db).count(f"in:{ali.id}") == 2                     # every work day, Saturday too
+    botapi.queue_reminders(db, datetime.combine(sat + timedelta(days=1), time(10)))
+    assert keys(db).count(f"in:{ali.id}") == 2                     # not on Sunday (off)
 
 
 def test_check_out_reminder_and_window(db, people):
@@ -295,7 +297,7 @@ def test_reminder_points_to_the_app_and_stops_when_checked_in_there(db, people, 
     today = date.today()
     botapi.queue_reminders(db, datetime.combine(today, time(8, 1)))
     msg = db.query(BotMessage).filter_by(person_id=ali.id).one()
-    assert "Please check in on *ConnectsPlus*" in msg.text
+    assert "*check-in* on *ConnectsPlus*" in msg.text
     c = client(db, botapi.router)
     r = c.post("/api/bot/help", json={"person_id": ali.id, "kind": "app_checkin", "note": "checked in on the app"})
     assert r.json()["status"] == "noted"
@@ -309,3 +311,24 @@ def test_reminder_points_to_the_app_and_stops_when_checked_in_there(db, people, 
     assert c.put(f"/api/bot/requests/help/{r.json()['id']}", json={"approve": True}).status_code == 400
     c.put(f"/api/bot/requests/help/{p['id']}", json={"approve": True})
     assert "resolved" in db.query(BotMessage).filter(BotMessage.key.startswith("help:")).one().text
+
+
+
+def test_new_defaults(db, monkeypatch):
+    """Netkom's defaults: the first reminder at 09:00, the attendance app is called Connect."""
+    monkeypatch.undo()
+    import importlib
+    fresh = importlib.reload(botapi)
+    try:
+        cfg = fresh.settings(db)
+        assert cfg["reminder_times"][0] == "09:00" and cfg["app_name"] == "Connect"
+    finally:
+        importlib.reload(botapi)
+
+
+def test_no_reminders_on_sunday(db, people):
+    sunday = MON + timedelta(days=6)
+    botapi.queue_reminders(db, datetime.combine(sunday, time(9, 5)))
+    assert keys(db) == []                                          # Sunday is off
+    botapi.queue_reminders(db, datetime.combine(MON + timedelta(days=5), time(8, 5)))
+    assert keys(db)                                                # Saturday is a work day

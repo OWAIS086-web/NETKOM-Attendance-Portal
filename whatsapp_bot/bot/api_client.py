@@ -130,6 +130,29 @@ class AttendanceApi:
         """Messages in the bot's private chats, for the portal's Chats page."""
         self._json("POST", "/api/bot/chat", items)
 
+    def save_contacts(self, items: list[dict], replace: bool = False) -> None:
+        """The bot's contacts for the portal's Saved contacts page: [{phone, name, at, saved, chatted}]
+        (POST /api/bot/contacts). replace=True: this is the whole list (the portal drops anyone not in it)."""
+        for i in range(0, max(len(items), 1), 500):
+            path = "/api/bot/contacts" + ("?replace=true" if replace and i == 0 else "")
+            self._json("POST", path, items[i:i + 500])
+
+    def guest_request(self, phone: str, name: str, kind: str, note: str | None) -> dict:
+        """A request from a number that is not a registered person, for HR's Requests page."""
+        return self._json("POST", "/api/bot/guest-request",
+                          {"phone": phone, "name": name[:100], "kind": kind, "note": (note or "")[:300] or None})
+
+    def contacts_sync(self) -> dict:
+        """{"pending": bool}: HR pressed Sync on the Saved contacts page (GET /api/bot/contacts/sync)."""
+        return self._json("GET", "/api/bot/contacts/sync")
+
+    def contacts_sync_done(self, note: str) -> None:
+        self._json("POST", "/api/bot/contacts/sync/done", {"note": note[:300]})
+
+    def chat_senders(self) -> list[str]:
+        """Numbers that wrote to the bot (GET /api/bot/chat/senders), from the portal's chat history."""
+        return [str(p) for p in self._json("GET", "/api/bot/chat/senders").get("phones") or []]
+
     def save_chat_media(self, meta: dict, data: bytes) -> None:
         """One chat message with its photo/video, for the portal's Chats page."""
         try:

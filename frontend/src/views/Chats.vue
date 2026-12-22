@@ -1,9 +1,10 @@
 <script setup>
 // Every message in the bot's private WhatsApp chats, both ways, shown like WhatsApp: what people sent (left)
 // and what Rehnuma, the bot, answered or sent first (right), with the real photos and videos.
-// Read-only: nothing can be sent from here.
+// Nothing can be sent from here; HR can delete a whole chat (the portal's copy only).
 import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import { api } from '../api'
+import { ask } from '../dialog'
 import Avatar from '../components/Avatar.vue'
 import ChatMedia from '../components/ChatMedia.vue'
 
@@ -79,6 +80,19 @@ async function loadMessages(scroll = false) {
   if (scroll || end) await toEnd()
   else if (rows.length > before) newBelow.value = true
 }
+const deleting = ref(false)
+async function deleteChat() {
+  const c = active.value
+  if (!c || !(await ask({ title: `Delete chat with ${who(c)}?`, message: `All ${c.count} messages and their photos and videos are removed from the portal.`,
+    details: ["The chat on the bot's phone is not touched.", 'New messages from this number appear here again.'], ok: 'Delete chat', danger: true }))) return
+  deleting.value = true
+  try {
+    await api.del(`/api/chats/${c.phone}`)
+    chats.value = chats.value.filter((x) => x.phone !== c.phone)
+    current.value = null
+    error.value = ''
+  } catch (e) { error.value = e.message } finally { deleting.value = false }
+}
 function onScroll() { if (atEnd()) newBelow.value = false }
 watch(current, () => { messages.value = []; loadMessages(true) })
 
@@ -126,10 +140,13 @@ onBeforeUnmount(() => clearInterval(timer))
             <small>+{{ active.phone }}<template v-if="!active.name"> · not on the employee list</template></small>
           </div>
           <span class="botchip"><img src="/rehnuma.jpg" alt="" />Rehnuma</span>
+          <button class="del" :disabled="deleting" title="Delete chat" aria-label="Delete chat" @click="deleteChat">
+            <svg viewBox="0 0 24 24"><path d="M9 3h6l1 1h4v2H4V4h4l1-1Zm-3 5h12l-1 13H7L6 8Zm4 2v9h1.5v-9H10Zm3.5 0v9H15v-9h-1.5Z" /></svg>
+          </button>
         </header>
 
         <div ref="box" class="msgs" @scroll="onScroll">
-          <div class="note">🔒 Messages between {{ who(active) }} and Rehnuma, the attendance bot. This page is read-only.</div>
+          <div class="note">🔒 Messages between {{ who(active) }} and Rehnuma, the attendance bot. Nothing is sent from this page.</div>
           <template v-for="(m, i) in messages" :key="m.id">
             <div v-if="newDay(i)" class="day"><span>{{ dayLabel(m.at) }}</span></div>
             <div class="msg" :class="[m.direction, { first: first(i) }]">
@@ -197,6 +214,9 @@ onBeforeUnmount(() => clearInterval(timer))
 .main { position: relative; display: flex; flex-direction: column; min-height: 0; background: var(--wa-bg); }
 .back { display: none; background: none; border: 0; color: var(--wa-text); font-size: 22px; padding: 0 4px; }
 .botchip { display: flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border-radius: 20px; background: rgba(255,255,255,.06); font-size: 13px; color: var(--wa-sub); }
+.del { flex: none; display: grid; place-items: center; width: 38px; height: 38px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--wa-sub); cursor: pointer; }
+.del svg { width: 21px; height: 21px; fill: currentColor; }
+.del:hover { background: rgba(241,92,109,.15); color: #f15c6d; }
 .botchip img { width: 26px; height: 26px; border-radius: 50%; background: #fff; }
 .msgs {
   flex: 1; overflow-y: auto; padding: 12px 7%; display: flex; flex-direction: column;

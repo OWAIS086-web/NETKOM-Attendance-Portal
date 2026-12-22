@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from neonize.client import NewClient
-from neonize.utils.enum import ChatPresence, ChatPresenceMedia, ReceiptType
+from neonize.utils.enum import ChatPresence, ChatPresenceMedia, Presence, ReceiptType
 from neonize.events import ConnectedEv, DisconnectedEv, HistorySyncEv, LoggedOutEv, MessageEv, PairStatusEv
 from neonize.utils.jid import build_jid
 
@@ -21,7 +21,82 @@ from .status import write_status
 
 log = logging.getLogger(__name__)
 PN_SERVER = "s.whatsapp.net"
-OUTBOX_EVERY_S = 60
+# Off by default: the bot sends NOTHING (no replies, reminders, HR notices, typing, blue ticks, profile changes)
+# until BOT_SEND_MESSAGES=true. It still connects, reads the phone's contacts, records group photos silently and
+# keeps incoming private messages for the portal's Chats page.
+SEND_MESSAGES = os.getenv("BOT_SEND_MESSAGES", "false").strip().lower() in ("1", "true", "yes", "on")
+SEND_METHODS = ("send_message", "send_image", "send_video", "send_audio", "send_document", "send_sticker",
+                "send_contact", "send_location", "reply_message", "edit_message", "revoke_message",
+                "send_reaction", "send_chat_presence", "send_presence", "mark_read", "set_profile_name",
+                "set_profile_photo", "set_status_message", "send_app_state", "build_reaction")
+
+
+class _Skip(Exception):
+    pass
+
+
+def silence(client) -> None:
+    """Make every method that sends something to WhatsApp do nothing (a safety net under SEND_MESSAGES).
+    The real send_message is kept as client._real_send_message, used only by a one-time send HR asked for
+    (CHECKOUT_NOW_FILE)."""
+    if hasattr(client, "send_message"):
+        client._real_send_message = client.send_message
+    for name in SEND_METHODS:
+        if hasattr(client, name):
+            def blocked(*_a, _name=name, **_k):
+                log.info("not sent (BOT_SEND_MESSAGES is off): %s", _name)
+            setattr(client, name, blocked)
+
+
+CHECKOUT_NOW_FILE = "send_checkout_now"   # created by HR: send the check-out reminder once, now (even read-only)
+CHECKIN_NOW_FILE = "send_checkin_now"     # ... the "check-in is missing" reminder once, now
+OUTBOX_EVERY_S = 30                 # how often reminders / HR decisions are sent (a batch per run)
+LOOKUP_CHUNK = 40                   # numbers per WhatsApp lookup (one request instead of one per number)
+
+
+def lookup_numbers(client, phones: list[str]) -> dict[str, bool]:
+    """{phone: on WhatsApp?} for many numbers, LOOKUP_CHUNK per request (a number WhatsApp did not answer for
+    is left out: it is still sent to). Also loads their WhatsApp ids
+    into the session, so sending to them later needs no lookup per message (which is what WhatsApp
+    limits with "429 too many requests")."""
+    out: dict[str, bool] = {}
+    for i in range(0, len(phones), LOOKUP_CHUNK):
+        chunk = phones[i:i + LOOKUP_CHUNK]
+        res = client.is_on_whatsapp(*("+" + p for p in chunk))
+        found = {}
+        for r in res:
+            digits = "".join(ch for ch in (r.Query or "") if ch.isdigit())
+            if digits:
+                out[digits] = bool(r.IsIn)
+                if r.IsIn:
+                    found[digits] = r.JID
+        if found:
+            try:
+                client.get_user_info(*found.values())
+            except Exception:   # noqa: BLE001  (only a speed-up)
+                log.debug("user info lookup failed", exc_info=True)
+        if i + LOOKUP_CHUNK < len(phones):
+            time.sleep(random.uniform(2.0, 4.0))
+    return out
+def phone_contacts(client) -> dict[str, str]:
+    """{phone: name} of the contacts saved on the bot phone (its address book, as WhatsApp syncs it to linked
+    devices). People WhatsApp lists by LID are mapped back to their number."""
+    out: dict[str, str] = {}
+    for c in client.contact.get_all_contacts():
+        name = (c.Info.FullName or c.Info.FirstName or "").strip()
+        if not name:
+            continue                       # only a WhatsApp name (push name): not saved by HR
+        jid = c.JID
+        if jid.Server == "lid":
+            try:
+                jid = client.get_pn_from_lid(jid)
+            except Exception:   # noqa: BLE001
+                continue
+        if jid.Server == PN_SERVER and jid.User:
+            out[normalize_phone(jid.User)] = name
+    return out
+
+
 SYNC_PAGE = 100            # messages asked for per request
 SYNC_MAX_PAGES = 8         # a sync goes back page by page until midnight, at most this many pages
 _paging: dict[str, int] = {}   # group -> pages still allowed in the running sync
@@ -65,7 +140,18 @@ def resolve_sender_phone(client, source) -> str | None:
     return None
 
 
-TYPING_MIN_S, TYPING_MAX_S = 0.6, 1.6
+TYPING_MIN_S, TYPING_MAX_S = 1.0, 2.5     # "typing..." shown before each message, longer for longer text
+
+
+def show_typing(client, chat, text: str = "") -> None:
+    """ "typing..." in the chat for a moment, like a person (longer text, a little longer). Cosmetic:
+    never stops the message itself."""
+    try:
+        client.send_chat_presence(chat, ChatPresence.CHAT_PRESENCE_COMPOSING,
+                                  ChatPresenceMedia.CHAT_PRESENCE_MEDIA_TEXT)
+        time.sleep(min(TYPING_MAX_S, TYPING_MIN_S + len(text) / 400) + random.uniform(0, 0.4))
+    except Exception:
+        log.debug("typing indicator failed", exc_info=True)
 
 
 def _helpers(client: NewClient, ev: MessageEv):
@@ -73,13 +159,7 @@ def _helpers(client: NewClient, ev: MessageEv):
     src = ev.Info.MessageSource
 
     def reply(text: str) -> None:
-        # "typing..." for a moment first, like a person (longer text, a little longer; at most ~1.6 s)
-        try:
-            client.send_chat_presence(src.Chat, ChatPresence.CHAT_PRESENCE_COMPOSING,
-                                      ChatPresenceMedia.CHAT_PRESENCE_MEDIA_TEXT)
-            time.sleep(min(TYPING_MAX_S, TYPING_MIN_S + len(text) / 600) + random.uniform(0, 0.3))
-        except Exception:   # cosmetic
-            log.debug("typing indicator failed", exc_info=True)
+        show_typing(client, src.Chat, text)
         client.reply_message(text, ev)
 
     def read() -> None:
@@ -164,6 +244,66 @@ def history_images(client, data, handler, more=None):
     return out
 
 
+def history_contacts(data) -> list[tuple[str, str, float]]:
+    """The private chats in a history sync (WhatsApp sends the existing chats when the QR code is scanned) where
+    the person wrote to the bot at least once: [(phone, name, time of their last message)]. The name is the one
+    saved on the bot phone, else the person's WhatsApp name (push name)."""
+    push = {}
+    for p in data.pushnames:
+        push[p.ID] = p.pushname
+    out = []
+    for conv in data.conversations:
+        user, _, server = conv.ID.partition("@")
+        if server == "lid":
+            user, _, server = (conv.pnJID or "").partition("@")
+        if server != PN_SERVER or not user:
+            continue                       # groups, broadcasts, newsletters, or a number WhatsApp hides
+        phone = normalize_phone(user.split(":")[0])
+        last_in = max((_ts_seconds(int(hm.message.messageTimestamp)) for hm in conv.messages
+                       if not hm.message.key.fromMe), default=None)
+        if not phone or last_in is None:
+            continue                       # the person never wrote: the bot must not write to them first
+        name = (conv.name or conv.displayName or push.get(conv.ID) or push.get(conv.pnJID or "") or "").strip()
+        out.append((phone, name, last_in))
+    return out
+
+
+def session_chats(session_db) -> list[tuple[str, str, float]]:
+    """People who wrote to the bot in a private chat, read from WhatsApp's own session store (it keeps a row for
+    every message received since linking, including the chats sent at the QR scan): [(phone, name, time)].
+    Chats by LID are mapped to the phone number; the name is the one saved on the bot phone, else their
+    WhatsApp name. Opened read-only."""
+    import sqlite3
+    user = lambda jid: (jid or "").split("@")[0].split(":")[0]   # noqa: E731
+    try:
+        con = sqlite3.connect(f"file:{session_db}?mode=ro", uri=True)
+        try:
+            dev = con.execute("SELECT jid, lid FROM whatsmeow_device LIMIT 1").fetchone() or ("", "")
+            ours = {user(dev[0]), user(dev[1])} - {""}
+            rows = con.execute("SELECT DISTINCT chat_jid, sender_jid FROM whatsmeow_message_secrets "
+                               "WHERE chat_jid LIKE '%@lid' OR chat_jid LIKE '%@s.whatsapp.net'").fetchall()
+            lid_pn = dict(con.execute("SELECT lid, pn FROM whatsmeow_lid_map").fetchall())
+            names = {}
+            for jid, full, first, push in con.execute(
+                    "SELECT their_jid, full_name, first_name, push_name FROM whatsmeow_contacts"):
+                names[user(jid)] = (full or first or push or "").strip() or names.get(user(jid), "")
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        log.warning("could not read chats from the WhatsApp session: %s", exc)
+        return []
+    out: dict[str, tuple[str, str, float]] = {}
+    now = time.time()
+    for chat, sender in rows:
+        if user(sender) in ours:
+            continue                                   # a message the bot sent
+        u = user(chat)
+        phone = normalize_phone(lid_pn.get(u, "") if chat.endswith("@lid") else u)
+        if phone and phone not in ours:
+            out[phone] = (phone, names.get(phone) or names.get(u, ""), now)
+    return list(out.values())
+
+
 def session_anchor(session_db, chat_key: str) -> tuple[str, float, bool] | None:
     """Fallback anchor when the bot has not seen a message in the group itself (e.g. right after
     an update): the newest message id WhatsApp's own session store recorded for that chat (it
@@ -241,13 +381,19 @@ def to_incoming_text(client: NewClient, ev: MessageEv) -> IncomingText | None:
         msg_id=ev.Info.ID,
         sender_phone=None if src.IsGroup or src.IsFromMe else resolve_sender_phone(client, src),
         text=text, is_group=bool(src.IsGroup), from_me=bool(src.IsFromMe),
-        reply=reply, read=read, typing=typing,
-        send_image=lambda data, caption: client.send_image(src.Chat, data, caption=caption),
+        reply=reply, read=read, typing=typing, timestamp=_ts_seconds(ev.Info.Timestamp),
+        send_image=lambda data, caption: (show_typing(client, src.Chat, caption),
+                                          client.send_image(src.Chat, data, caption=caption)),
     )
 
 
 def run(cfg: Config, handler: AttendanceHandler) -> None:
+    global SEND_MESSAGES
+    SEND_MESSAGES = os.getenv("BOT_SEND_MESSAGES", "false").strip().lower() in ("1", "true", "yes", "on")  # after .env
     client = NewClient(str(cfg.data_dir / "whatsapp_session"))
+    if not SEND_MESSAGES:
+        silence(client)
+        log.warning("BOT_SEND_MESSAGES is off: the bot sends no messages to anyone (read-only)")
     # one worker per message would let a burst of images overload the AI backend
     gate = threading.Semaphore(2)
 
@@ -273,16 +419,40 @@ def run(cfg: Config, handler: AttendanceHandler) -> None:
     def outbox_loop():
         """Reminders and leave decisions: ask the portal every minute while connected."""
         def send(phone: str, text: str) -> None:
-            client.send_message(build_jid(phone), text)
+            jid = build_jid(phone)
+            show_typing(client, jid, text)
+            client.send_message(jid, text)
 
         def send_image(phone: str, data: bytes, caption: str) -> None:
-            client.send_image(build_jid(phone), data, caption=caption)
+            jid = build_jid(phone)
+            show_typing(client, jid, caption)
+            client.send_image(jid, data, caption=caption)
+
+        def send_bulk(phone: str, text: str) -> None:
+            """Reminders to many people at once: plain text, no "typing..." pause."""
+            client.send_message(build_jid(phone), text)
         while True:
             time.sleep(OUTBOX_EVERY_S)
             if not online.is_set():
                 continue
             try:
-                handler.run_outbox(send, send_image)
+                if handler.contacts_sync_requested():          # HR pressed "Sync" on the Saved contacts page
+                    handler.sync_contacts(lambda: phone_contacts(client),
+                                          lambda: session_chats(cfg.data_dir / "whatsapp_session"))
+                handler.load_phone_contacts(lambda: phone_contacts(client))
+                for name, now_send in ((CHECKOUT_NOW_FILE, handler.send_checkout_now),
+                                       (CHECKIN_NOW_FILE, handler.send_checkin_now)):
+                    trigger = cfg.data_dir / name
+                    if trigger.exists():
+                        trigger.unlink(missing_ok=True)      # once: never repeated by a crash or restart
+                        real = getattr(client, "_real_send_message", client.send_message)
+                        now_send(lambda phone, text: real(build_jid(phone), text))
+                if not SEND_MESSAGES:
+                    raise _Skip       # nothing is sent; reminders stay queued on the portal
+                handler.run_outbox(send, send_image, lookup=lambda phones: lookup_numbers(client, phones),
+                                   send_bulk=send_bulk)
+            except _Skip:
+                pass
             except Exception:
                 log.exception("outbox run failed")
             req = handler.sync_request
@@ -305,9 +475,14 @@ def run(cfg: Config, handler: AttendanceHandler) -> None:
     def _connected(_c, _ev):
         log.info("WhatsApp connected")
         online.set()
+        try:   # WhatsApp shows "typing..." only from an account that is online
+            client.send_presence(Presence.AVAILABLE)
+        except Exception:
+            log.debug("could not set online presence", exc_info=True)
         write_status(cfg.data_dir, "connected")
         (cfg.data_dir / "login_qr.png").unlink(missing_ok=True)
-        threading.Thread(target=set_name, name="profile-name", daemon=True).start()
+        if SEND_MESSAGES:
+            threading.Thread(target=set_name, name="profile-name", daemon=True).start()
 
     def set_name():
         """WhatsApp profile name = the bot name from the portal, photo = the logo (each only when it changed)."""
@@ -370,6 +545,9 @@ def run(cfg: Config, handler: AttendanceHandler) -> None:
         while True:
             c, data = history.get()
             try:
+                found = history_contacts(data)
+                if found:
+                    handler.remember_contacts(found)
                 for incoming in history_images(c, data, handler, more):
                     with gate:
                         status = handler.handle(incoming)
@@ -391,6 +569,11 @@ def run(cfg: Config, handler: AttendanceHandler) -> None:
                 handler.state.remember_group_msg(f"{src.Chat.User}@{src.Chat.Server}", ev.Info.ID,
                                                  _ts_seconds(ev.Info.Timestamp), bool(src.IsFromMe))
             text = to_incoming_text(c, ev)
+            if not SEND_MESSAGES and not src.IsGroup:
+                if text is not None and not text.from_me and text.sender_phone:
+                    handler.chatlog.record(text.sender_phone, "in", text.text)   # kept for the Chats page only
+                    handler.state.touch(text.sender_phone)
+                return            # read-only: no reply, no check-in from a private chat
             if text is not None:
                 chats.submit(_guard, handler.handle_text, text)
                 return

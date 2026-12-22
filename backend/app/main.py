@@ -17,7 +17,8 @@ from sqlalchemy.orm import Session
 
 import cv2
 
-from . import admin_api, alerts, botapi, chats, connects, liveness, migrations, proofs, rules, training, whatsapp_ctl
+from . import (admin_api, alerts, botapi, chats, connects, liveness, migrations, missing, proofs, rules, training,
+               whatsapp_ctl)
 from .config import CORS_ORIGINS, DEFAULT_HR_PASSWORD, HR_PASSWORD, HR_USERNAME
 from .db import (Attendance, Embedding, GroupPhoto, Person, PersonPhoto, SessionLocal, User,
                  engine, get_db)
@@ -58,6 +59,7 @@ app.include_router(alerts.router)
 app.include_router(training.router)
 app.include_router(botapi.router)
 app.include_router(chats.router)
+app.include_router(missing.router)
 from . import bulk_register  # noqa: E402  (registered before /api/register for clarity)
 app.include_router(bulk_register.router)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"],
@@ -118,6 +120,28 @@ def list_people(db: Session = Depends(get_db), _=Depends(current_hr)):
     return [{"id": i, "name": n, "employee_code": c, "samples": s, "has_photo": i in with_photo,
              "created_at": t.isoformat(timespec="seconds") if t else None}
             for i, n, c, s, t in rows]
+
+
+class PersonEdit(BaseModel):
+    name: str
+    employee_code: str | None = None
+
+
+@app.put("/api/people/{pid}")
+def edit_person(pid: int, body: PersonEdit, db: Session = Depends(get_db), _=Depends(current_hr)):
+    """HR corrects a person's name or employee code (photos and attendance stay)."""
+    person = db.get(Person, pid)
+    if not person:
+        raise HTTPException(404, "Not found")
+    name = body.name.strip()
+    if not name or len(name) > 100:
+        raise HTTPException(400, "Name is required (max 100 chars)")
+    if db.query(Person.id).filter(func.lower(Person.name) == name.lower(), Person.id != pid).first():
+        raise HTTPException(409, "Another person already has this name")
+    person.name = name
+    person.employee_code = (body.employee_code or "").strip()[:50] or None
+    db.commit()
+    return {"id": person.id, "name": person.name, "employee_code": person.employee_code}
 
 
 @app.delete("/api/people/{pid}")
@@ -426,6 +450,20 @@ def group_photo(photo_id: int, db: Session = Depends(get_db), _=Depends(current_
     return FileResponse(f, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
+@app.delete("/api/group/photos/{photo_id}")
+def group_photo_delete(photo_id: int, db: Session = Depends(get_db), _=Depends(current_hr)):
+    """Delete one group photo record and its stored picture (check-ins it made stay; delete those in Attendance)."""
+    ph = db.get(GroupPhoto, photo_id)
+    if ph is None:
+        raise HTTPException(404, "Not found")
+    f = proofs.path(ph.proof)
+    db.delete(ph)
+    db.commit()
+    if f is not None and not db.query(GroupPhoto.id).filter(GroupPhoto.proof == ph.proof).first():
+        f.unlink(missing_ok=True)
+    return {"ok": True}
+
+
 @app.post("/api/attendance/verify")
 async def attendance_verify(file: UploadFile = File(...), db: Session = Depends(get_db),
                             caller: str = Depends(hr_or_device), lat: float | None = Form(None),
@@ -561,6 +599,36 @@ def attendance_xlsx(start: date, end: date, person_ids: str | None = Query(None)
 def ppe_summary(start: date, end: date, db: Session = Depends(get_db),
                 _=Depends(current_hr)):
     return ppe_report(db, start, end)
+
+
+class PpeEdit(BaseModel):
+    ok: bool = True       # HR checked the photo: everything required was worn (a wrong detection)
+
+
+def _ppe_record(db: Session, person_id: int, day: date) -> Attendance:
+    rec = db.query(Attendance).filter_by(person_id=person_id, day=day).first()
+    if rec is None or not rec.ppe:
+        raise HTTPException(404, "No PPE check for this person on this day")
+    return rec
+
+
+@app.put("/api/reports/ppe/{person_id}/{day}")
+def ppe_edit(person_id: int, day: date, body: PpeEdit, db: Session = Depends(get_db), _=Depends(current_hr)):
+    """Correct a PPE result: mark every checked item as worn (the check-in itself is not changed)."""
+    rec = _ppe_record(db, person_id, day)
+    if body.ok:
+        rec.ppe = {k: True for k in rec.ppe}
+    db.commit()
+    return {"ok": True, "ppe": rec.ppe}
+
+
+@app.delete("/api/reports/ppe/{person_id}/{day}")
+def ppe_delete(person_id: int, day: date, db: Session = Depends(get_db), _=Depends(current_hr)):
+    """Remove a day's PPE result from the report (the check-in itself stays in Attendance)."""
+    rec = _ppe_record(db, person_id, day)
+    rec.ppe = None
+    db.commit()
+    return {"ok": True}
 
 
 @app.get("/api/reports/ppe.xlsx")

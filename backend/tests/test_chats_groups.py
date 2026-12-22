@@ -59,3 +59,18 @@ def test_chat_photos_are_stored_once_and_served(db, people, tmp_path, monkeypatc
     bad = c.post("/api/bot/chat/media", files={"file": ("m", b"not a photo")},
                  data={"phone": "923001111111", "direction": "in"})
     assert bad.status_code == 400
+
+
+def test_hr_deletes_a_chat_with_its_photos(db, people, tmp_path, monkeypatch):
+    monkeypatch.setattr(chats, "MEDIA_DIR", tmp_path)
+    c = client(db, chats.router)
+    jpg = b"\xff\xd8\xff\xe0" + b"y" * 100
+    for phone in ("923001111111", "971509999999"):        # same picture in two chats
+        c.post("/api/bot/chat/media", files={"file": ("m", jpg)}, data={"phone": phone, "direction": "in"})
+    c.post("/api/bot/chat", json=[{"phone": "923001111111", "direction": "out", "text": "Hello"}])
+    assert c.delete("/api/chats/+92 300 1111111").json() == {"deleted": 2}
+    assert [x["phone"] for x in c.get("/api/chats").json()] == ["971509999999"]
+    assert len(list(tmp_path.rglob("*.jpg"))) == 1                         # still used by the other chat
+    assert c.delete("/api/chats/971509999999").json() == {"deleted": 1}
+    assert not list(tmp_path.rglob("*.jpg"))                               # nobody uses it any more: gone
+    assert c.delete("/api/chats/971509999999").status_code == 404

@@ -70,6 +70,9 @@ MIGRATIONS = [
     (3, "per-site proof (video/photo) and required PPE", _site_rules),
     (4, "proof photos/videos, reminder times, leave requests", _bot_features),
     (5, "photos and videos on the Chats page", _chat_media),
+    (6, "WhatsApp answer to requests from unregistered numbers", lambda conn: (
+        add_column(conn, "guest_requests", "reply", "VARCHAR(500)"),
+        add_column(conn, "guest_requests", "reply_sent_at", "TIMESTAMP"))),
 ]
 
 

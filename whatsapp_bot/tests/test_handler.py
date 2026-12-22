@@ -79,7 +79,8 @@ def test_groups_own_messages_ignored(handler, backend):
 
 
 def test_stale_and_forwarded(handler, backend):
-    assert handler.handle(make_msg(handler, timestamp=time.time() - 3600)) == "stale"
+    assert handler.handle(make_msg(handler, timestamp=time.time() - 3600)) == "old"   # no check-in, no answer
+    assert handler.replies == []
     assert handler.handle(make_msg(handler, is_forwarded=True)) == "forwarded"
     assert backend.calls == []
 
@@ -145,16 +146,19 @@ def test_greeting_uses_registered_name_and_asks_for_selfie(handler):
     assert handler.handle_text(text_msg(handler, "qwerty zxcv")) == "unclear"      # ... and no loop
 
 
-def test_text_from_unregistered_number(handler, cfg):
+def test_text_from_unregistered_number(handler, cfg, backend):
     assert handler.handle_text(text_msg(handler, "hi", phone="15550001111")) == "unauthorized"
     assert handler.replies == []
     object.__setattr__(cfg, "reply_to_unauthorized", True)
-    handler.handle_text(text_msg(handler, "hi", phone="15550001111"))
-    assert "not registered as a Connect employee" in handler.replies[0] and "Rehnuma" in handler.replies[0]
-    handler.handle_text(text_msg(handler, "Can you plz ask her to add me on my behaf", phone="15550001111"))
-    assert "noted your request" in handler.replies[-1]
-    handler.handle(make_msg(handler, phone="15550001111"))
-    assert "did not use it" in handler.replies[-1] and len(handler.replies) == 3     # every message answered
+    assert handler.handle_text(text_msg(handler, "hi", phone="15550001111")) == "greeted"   # same chat as everyone
+    assert "Rehnuma" in handler.replies[0] and "not registered" not in handler.replies[0]
+    assert handler.handle_text(text_msg(handler, "the app keeps crashing", phone="15550001111")) == "problem_crash"
+    assert handler.handle_text(text_msg(handler, "I need leave tomorrow", phone="15550001111")) == "noted_for_hr"
+    assert "HR" in handler.replies[-1] and "not registered" not in " ".join(handler.replies)
+    assert handler.handle_text(text_msg(handler, "4", phone="15550001111")) == "noted_for_hr"     # forgot login
+    assert [(g["phone"], g["kind"]) for g in backend.guests] == [("15550001111", "leave"), ("15550001111", "login")]
+    assert "Tue" in backend.guests[0]["note"] or "(" in backend.guests[0]["note"]   # the leave dates
+    assert backend.calls == [] or all("/request" not in c for c in map(str, backend.calls))   # nothing in their name
 
 
 def test_text_ignored_cases_and_duplicates(handler):
@@ -210,3 +214,28 @@ def test_mark_sends_whatsapp_number_as_source(handler, backend):
     assert handler.handle(make_msg(handler)) == "marked"
     assert backend.sources == ["WA +923001234567"]
     assert len("WA +923001234567") <= 20   # fits the attendance.source column (VARCHAR 20)
+
+
+def test_old_messages_are_not_answered(handler):
+    # "hello" sent at 1 pm, delivered when the bot came back at 3 pm: kept on the Chats page, never answered
+    assert handler.handle_text(text_msg(handler, "hello", timestamp=time.time() - 2 * 3600)) == "old"
+    assert handler.replies == []
+    assert handler.handle_text(text_msg(handler, "hello", timestamp=time.time() - 30)) == "greeted"   # new: answered
+    assert len(handler.replies) == 1
+
+
+def test_mark_attendance_checks_connectsplus_first(handler):
+    class Lists:
+        def __init__(self, not_marked, pending):
+            self.l = (not_marked, pending)
+
+        def lists(self):
+            return self.l
+    me = {"name": "Awais", "whatsAppNumber": "923001234567"}
+    handler.connects = Lists([], [])                      # not in the API lists: present
+    assert handler.handle_text(text_msg(handler, "1")) == "already_present"
+    assert "already marked *present*" in handler.replies[-1]
+    handler.connects = Lists([], [me])                    # checked in, not out
+    assert handler.handle_text(text_msg(handler, "1")) == "already_checked_in"
+    handler.connects = Lists([me], [])                    # not marked: the check-in steps
+    assert handler.handle_text(text_msg(handler, "1")) == "prompted"

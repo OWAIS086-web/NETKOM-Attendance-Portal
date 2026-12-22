@@ -16,6 +16,8 @@ ATTENDANCE, LEAVE, APP_PROBLEM, FORGOT_LOGIN, TUTORIAL, GREETING, THANKS, REMIND
     "attendance", "leave", "app_problem", "forgot_login", "tutorial", "greeting", "thanks", "remind", "no")
 HOW_ARE_YOU, FEELING = "how_are_you", "feeling"     # small talk: "how are you?" / "I am fine"
 GUIDE = "guide"                                      # picture guide: checking in on the app
+CHAT = "chat"                                        # small talk: who are you, compliments, love, bye
+HR_GUIDE = "hr_guide"                                # picture guide: HR requests on the app
 APP_CHECKED_IN = "app_checked_in"                    # "I checked in on the app (ConnectsPlus)"
 NEGATIONS = {"not", "can't", "cant", "cannot", "unable", "nahi", "nhi", "didn't", "didnt", "couldn't", "couldnt",
              "won't", "wont", "isn't", "doesn't", "problem", "issue"}
@@ -50,6 +52,12 @@ PHRASES = {
             "just joined", "i'm new", "i am new", "im new", "new here", "new employee", "first time", "first day",
             "how do i mark", "how to mark", "how can i mark", "how to check in", "how do i check in",
             "attendance in app", "attendance on app", "app me attendance", "app mein attendance"],
+    HR_GUIDE: ["hr request", "hr requests", "request to hr", "request hr", "hr se request", "hr ko request",
+               "bank details", "bank detail", "bank account", "change bank", "salary account", "account change",
+               "delay deduction", "deduction refund", "refund deduction", "missed allowance", "allowance missing",
+               "allowance nahi", "mobile allowance", "phone allowance", "add mobile", "overtime query", "over time",
+               "resignation notice", "submit resignation", "resign", "job chor", "naukri chor", "highlight achievement",
+               "work achievement", "grievance", "complaint", "shikayat", "raise a concern", "work concern"],
     TUTORIAL: ["how to", "how do i", "how can i", "what to do", "what should i do", "kaise", "kese", "kesay",
                "kya karna", "kya karun", "teach me", "show me", "explain", "tutorial", "steps",
                "instructions", "i don't know", "i dont know", "samajh nahi", "pata nahi", "need help", "help me"],
@@ -58,12 +66,22 @@ PHRASES = {
                  "punch in", "punch out", "sign in"],
     REMIND: ["remind me", "reminder time", "stop reminder", "stop reminders", "reminders off", "change reminder"],
     APP_CHECKED_IN: ["checked in on the app", "check in on the app", "checked in on app", "check in on app",
-                     "checkin on app", "checked in on connectsplus", "check in on connectsplus", "already checked in",
+                     "checkin on app", "checked in on connectsplus", "already check", "already mark",
+                     "already done", "check in done", "checkin done", "check-in done", "check in ho gaya",
+                     "check in ho gya", "checkin ho gaya", "check in kar chuka", "check in kar chuki", "laga chuka",
+                     "laga chuki", "laga diya", "attendance marked", "marked my attendance", "i did check in", "check in on connectsplus", "already checked in",
                      "i have checked in", "i checked in", "i've checked in", "done on the app", "done on app",
                      "marked on the app", "marked on app", "marked in app", "attendance done", "app se laga",
                      "app par laga", "app pe laga", "app pr laga", "attendance laga di", "haziri laga di",
                      "hazri laga di", "laga di hai", "laga li hai", "check in kar liya", "check in kar li",
                      "checkin kar li", "checked in already", "did it on the app", "did check in"],
+    CHAT: ["i love you", "love you", "luv you", "love u", "miss you", "miss u", "i like you", "marry me",
+           "you are good", "you are very good", "you are great", "you are nice", "you are the best", "you are amazing",
+           "you are smart", "good bot", "nice bot", "good job", "well done", "great job", "nice work",
+           "who are you", "who r u", "what are you", "what is your name", "what's your name", "your name",
+           "are you a bot", "are you bot", "are you human", "are you real", "are you ai", "are you a robot",
+           "kaun ho", "kon ho", "tum kaun", "aap kaun", "ap kaun", "tumhara naam", "aapka naam", "apka naam",
+           "good night", "bye", "goodbye", "good bye", "see you", "allah hafiz", "khuda hafiz", "take care"],
     THANKS: ["thank you", "thanks", "thank u", "shukriya", "shukria", "jazakallah", "ok thanks", "thank you so much",
              "thanks a lot", "many thanks", "bohat shukriya", "bahut shukriya", "jazak allah", "meharbani"],
     GREETING: ["assalam", "salam", "aoa", "good morning", "good evening", "good afternoon"],
@@ -83,11 +101,15 @@ WORDS = {
                   "signal": 1, "crash": 2, "hang": 1, "slow": 1, "blurry": 1, "dark": 1, "battery": 1},
     FORGOT_LOGIN: {"password": 3, "login": 2, "username": 2, "pin": 1, "forgot": 1, "forget": 1, "locked": 1},
     GUIDE: {"guide": 3, "screenshots": 3, "pictures": 3, "new": 1},
+    HR_GUIDE: {"allowance": 3, "deduction": 3, "deductions": 3, "overtime": 3, "resignation": 3, "resign": 3,
+               "grievance": 3, "complaint": 3, "refund": 2, "bank": 2, "salary": 2, "achievement": 2,
+               "shikayat": 3, "istifa": 3, "kataoti": 3},
     TUTORIAL: {"help": 2, "how": 1, "tutorial": 3, "madad": 2, "steps": 2, "explain": 2, "kaise": 2,
                "?": 0},
     ATTENDANCE: {"attendance": 2, "present": 1, "haziri": 2, "hazri": 2, "mark": 1, "selfie": 1, "photo": 1,
                  "video": 1, "in": 0, "out": 0},
     APP_CHECKED_IN: {"connectsplus": 2},
+    CHAT: {"bye": 3, "byebye": 3, "gn": 2, "❤": 3, "❤️": 3, "😘": 3, "😍": 3, "lol": 2, "haha": 2, "hahaha": 2},
     THANKS: {"thankyou": 3, "thanku": 3, "thanx": 3, "thnx": 3, "thnks": 3, "thanks": 3, "tnx": 3, "ty": 2,
              "shukran": 3, "jazakallah": 3, "jazakallahkhair": 3, "meharbani": 3, "mehrbani": 3, "thank": 2, "shukriya": 3, "shukria": 3, "thx": 3, "ok": 1, "okay": 1, "done": 1},
     FEELING: {"fine": 2, "good": 1, "theek": 2, "thik": 2, "alhamdulillah": 3, "great": 1, "well": 1},
@@ -97,9 +119,10 @@ WORDS = {
 }
 # Answers to the follow-up question: a number or one of these words.
 MENU = ("1️⃣ Mark my attendance\n2️⃣ Problem in attendance\n3️⃣ I am on leave\n"
-        "4️⃣ I forgot my login\n5️⃣ Help\n6️⃣ Guide: how to mark attendance in the app (pictures)\n\nReply with the number, or just tell me in your own words.")
+        "4️⃣ I forgot my login\n5️⃣ Help\n6️⃣ Guide: how to mark attendance in the app (pictures)\n"
+        "7️⃣ Guide: how to send an HR request in the app (pictures)\n\nReply with the number, or just tell me in your own words.")
 CLARIFY = "🤔 Sorry, I did not quite understand. What would you like to do?\n\n" + MENU
-CHOICES = {"1": ATTENDANCE, "2": APP_PROBLEM, "3": LEAVE, "4": FORGOT_LOGIN, "5": TUTORIAL, "6": GUIDE}
+CHOICES = {"1": ATTENDANCE, "2": APP_PROBLEM, "3": LEAVE, "4": FORGOT_LOGIN, "5": TUTORIAL, "6": GUIDE, "7": HR_GUIDE}
 
 
 FIXED_PHRASES = ("it works", "it's working", "its working", "working now", "works now", "solved", "fixed",
@@ -158,7 +181,10 @@ def classify(text: str) -> str | None:
     if not s:
         return None
     # A greeting or thanks next to a real request: the request wins.
-    real = {k: v for k, v in s.items() if k not in (GREETING, THANKS, HOW_ARE_YOU, FEELING)}
+    real = {k: v for k, v in s.items() if k not in (GREETING, THANKS, HOW_ARE_YOU, FEELING, CHAT)}
+    # Small talk ("i love you", "who are you", "bye") unless a real request is clearly there too.
+    if s.get(CHAT, 0) >= 2 and max(real.values(), default=0) < 2:
+        return CHAT
     # Small talk ("how are you?", "I'm fine") unless a real request is clearly there too.
     talk = max((HOW_ARE_YOU, FEELING), key=lambda k: s.get(k, 0))
     if s.get(talk, 0) > s.get(GREETING, 0) and max(real.values(), default=0) < 3 \
@@ -167,6 +193,8 @@ def classify(text: str) -> str | None:
     real.pop(HOW_ARE_YOU, None)
     pool = real or s
     best = sorted(pool.items(), key=lambda kv: -kv[1])
+    if pool.get(HR_GUIDE, 0) >= 3 and best[0][0] in (TUTORIAL, ATTENDANCE, GUIDE, HR_GUIDE, APP_PROBLEM):
+        return HR_GUIDE             # "how do I resign", "missed allowance problem": the HR request guide
     if pool.get(GUIDE, 0) >= 3 and best[0][0] in (TUTORIAL, ATTENDANCE, GUIDE):
         return GUIDE                # "how do I mark attendance", "step by step": the picture guide
     if best[0][0] == APP_CHECKED_IN and NEGATIONS & set(normalise(text).split()):
@@ -181,3 +209,18 @@ def classify(text: str) -> str | None:
                 return specific
         return None
     return best[0][0]
+
+
+def chat_kind(text: str) -> str:
+    """Which small talk: love | who | bye | praise | laugh."""
+    t = f" {normalise(text)} "
+    if any(w in t for w in (" love", " luv", " miss you", " miss u", " like you", " marry", "❤", "😘", "😍")):
+        return "love"
+    if any(w in t for w in (" who ", " what are you", " name", " bot ", " bot?", " human", " real", " ai ", " ai?",
+                            " robot", " kaun", " kon ", " naam")):
+        return "who"
+    if any(w in t for w in (" bye", " good night", " gn ", " see you", " hafiz", " take care")):
+        return "bye"
+    if any(w in t for w in (" lol", " haha")):
+        return "laugh"
+    return "praise"

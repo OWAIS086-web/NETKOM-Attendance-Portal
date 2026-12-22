@@ -1,6 +1,7 @@
 <script setup>
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { api, PPE_ITEMS, PROOFS } from '../api'
+import { ask } from '../dialog'
 import AuthMedia from '../components/AuthMedia.vue'
 
 const TABS = [
@@ -39,14 +40,16 @@ const loadTraining = async () => {
   if (training.value.training) poll = setTimeout(loadTraining, 3000)
 }
 const train = () => guard(async () => { await api.json('/api/training/train', {}); await loadTraining() }, 'Training started. This can take a few minutes.')
-const wipe = () => confirm('Delete all saved training photos and learned checks? The built-in rules will be used again.') &&
+const wipe = async () => (await ask({ title: 'Delete all training data?', message: 'All saved training photos and learned checks are deleted.',
+  details: ['The built-in rules are used again.'], ok: 'Delete all', danger: true })) &&
   guard(async () => { await api.del('/api/training/data'); await Promise.all([loadTraining(), loadPhotos()]) }, 'Training data deleted.')
 const pctText = (v) => (v == null ? '—' : Math.round(v * 100) + '%')
 const photos = ref([])
 const photoLimit = ref(24)
 const bigPhoto = ref('')
 const loadPhotos = async () => (photos.value = await api.get('/api/training/photos'))
-const delPhoto = (p) => confirm('Delete this training photo and its answers?') && guard(async () => {
+const delPhoto = async (p) => (await ask({ title: 'Delete this training photo?', message: 'The photo and its answers are deleted.',
+  ok: 'Delete photo', danger: true })) && guard(async () => {
   await api.del(`/api/training/photos/${p.image}`)
   photos.value = photos.value.filter((x) => x.image !== p.image)
   await loadTraining()

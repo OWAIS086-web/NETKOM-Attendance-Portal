@@ -3,6 +3,7 @@
 // writes in the group, so this page is the only place the result is shown.
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { api, ymd, PPE_ITEMS } from '../api'
+import { ask } from '../dialog'
 import AuthMedia from '../components/AuthMedia.vue'
 
 const day = ref(ymd(new Date()))
@@ -43,6 +44,17 @@ let fast = null
 let after = 0
 const ACTION = { check_in: 'checked in', already: 'already in', check_out: 'checked out' }
 
+// Delete one photo record (its check-ins stay: delete those in Attendance records if needed)
+async function removePhoto(ph) {
+  if (!(await ask({ title: 'Delete this group photo?', message: `The photo from ${ph.group} at ${hhmm(ph.taken_at)} is removed.`,
+    details: ['The check-ins it made stay. Delete them in Attendance records if they were wrong.'], ok: 'Delete photo', danger: true }))) return
+  error.value = ''
+  try {
+    await api.del(`/api/group/photos/${ph.id}`)
+    big.value = null
+    await load()
+  } catch (e) { error.value = e.message }
+}
 // "Remove group": stop watching it and delete its photos from this page (optionally also its check-ins)
 const groupList = computed(() => {
   const known = data.value?.known_groups || []
@@ -51,9 +63,11 @@ const groupList = computed(() => {
 })
 const removed = ref('')
 async function removeGroup(g) {
-  if (!confirm(`Remove the group "${g.name}"?\n\nThe bot stops reading it, and its ${g.photos} photo record(s) are deleted from this page.`)) return
-  const checkins = g.photos > 0 && confirm(`Also delete the check-ins that photos from "${g.name}" recorded?\n\n` +
-    'OK = delete them (only ones with no check-out yet). Cancel = keep the attendance records.')
+  const choice = await ask({ title: `Remove the group "${g.name}"?`, message: `The bot stops reading it, and its ${g.photos} photo record(s) are deleted from this page.`,
+    details: g.photos > 0 ? ['Keep check-ins: attendance from its photos stays.', 'Also delete check-ins: removes the ones with no check-out yet.'] : [],
+    ok: g.photos > 0 ? 'Remove, keep check-ins' : 'Remove group', alt: g.photos > 0 ? 'Remove + delete check-ins' : '', altDanger: true, danger: true })
+  if (!choice) return
+  const checkins = choice === 'alt'
   error.value = ''
   try {
     const r = await api.del(`/api/group?name=${encodeURIComponent(g.name)}&checkins=${checkins}`)
@@ -123,7 +137,7 @@ onBeforeUnmount(() => { clearInterval(timer); clearInterval(fast) })
             <span v-else class="muted small">photo not stored</span>
           </div>
           <div class="info">
-            <b>{{ hhmm(ph.taken_at) }}</b>
+            <span class="phead"><b>{{ hhmm(ph.taken_at) }}</b><button class="danger tiny" title="Delete this photo" @click="removePhoto(ph)">Delete</button></span>
             <span class="muted small">{{ ph.group }} · {{ ph.faces }} face{{ ph.faces === 1 ? '' : 's' }}</span>
             <ul>
               <li v-for="p in ph.people" :key="p.person_id">
@@ -170,6 +184,7 @@ onBeforeUnmount(() => { clearInterval(timer); clearInterval(fast) })
 
 <style scoped>
 .small { font-size: 13px; }
+.phead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
 .stat { display: flex; flex-direction: column; gap: 4px; margin-bottom: 0; }

@@ -46,6 +46,7 @@ class FakeBackend:
         self.reminder = {"check_in": "08:00", "check_out": "17:00", "own": [None, None], "enabled": True}
         self.mark_fields = []
         self.app_state = None      # None: backend has no app-status endpoint
+        self.senders = []          # numbers that wrote to the bot (portal chat history)
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -53,6 +54,19 @@ class FakeBackend:
             body = json.loads(request.content) if request.content else None
             if path.startswith("/api/bot/app-status/"):
                 return httpx.Response(200, json={"state": self.app_state}) if self.app_state else httpx.Response(404)
+            if path == "/api/bot/guest-request":
+                self.guests = getattr(self, "guests", []) + [body]
+                return httpx.Response(200, json={"id": 1, "already": False})
+            if path == "/api/bot/contacts/sync":
+                return httpx.Response(200, json={"pending": False})
+            if path == "/api/bot/contacts/sync/done":
+                self.sync_note = body["note"]
+                return httpx.Response(200, json={"ok": True})
+            if path == "/api/bot/contacts":
+                self.contacts = body
+                return httpx.Response(200, json={"saved": len(body)})
+            if path == "/api/bot/chat/senders":
+                return httpx.Response(200, json={"phones": self.senders})
             if path == "/api/bot/settings":
                 return httpx.Response(200, json=self.settings)
             if path == "/api/bot/outbox":
@@ -105,8 +119,28 @@ def handler(cfg, backend):
                           transport=httpx.MockTransport(backend))
     api = AttendanceApi(cfg.api_base_url, "k", retries=1, client=client)
     h = AttendanceHandler(cfg, EmployeeDirectory.from_csv(cfg.employees_file), api, StateStore(cfg.state_db))
+    h.connects = ApiLists()        # reminders follow the ConnectsPlus lists: these people are "not checked in"
     h.replies = []
     return h
+
+
+class ApiLists:
+    """ConnectsPlus for tests: PHONE and Sara's number are not checked in; nobody is waiting to check out."""
+    def __init__(self, not_marked=(PHONE, "923009999999"), pending=()):
+        self.not_marked_phones, self.pending_phones = list(not_marked), list(pending)
+
+    def lists(self):
+        return ([{"name": "x", "whatsAppNumber": p} for p in self.not_marked_phones],
+                [{"name": "x", "whatsAppNumber": p} for p in self.pending_phones])
+
+    def not_marked(self):
+        return self.lists()[0]
+
+    def pending_checkout(self):
+        return self.lists()[1]
+
+    def everyone(self):
+        return self.lists()[0] + self.lists()[1]
 
 
 _n = 0

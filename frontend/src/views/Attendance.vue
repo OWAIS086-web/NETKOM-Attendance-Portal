@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
 import { api, ymd, sourceLabel, download, hm, PPE_ITEMS } from '../api'
+import { ask } from '../dialog'
 import AuthMedia from '../components/AuthMedia.vue'
 
 const people = ref([])
@@ -99,6 +100,33 @@ const showProof = (p, r, which) => (proof.value = {
 })
 
 const single = computed(() => (report.value?.people.length === 1 ? report.value.people[0] : null))
+// HR edits a day's times, deletes a day, or adds a missing day (for the one person shown)
+const edit = ref(null)            // { day, in, out, isNew }
+const editMsg = ref('')
+const startEdit = (r) => { edit.value = { day: r.day, in: r.check_in.slice(11, 16), out: r.check_out ? r.check_out.slice(11, 16) : '', isNew: false }; editMsg.value = '' }
+const startAdd = () => { edit.value = { day: today, in: '09:00', out: '', isNew: true }; editMsg.value = '' }
+async function saveEdit() {
+  const e = edit.value
+  error.value = ''
+  try {
+    if (!e.day || !e.in) throw new Error('Date and check-in time are needed')
+    if (e.isNew && single.value.records.some((r) => r.day === e.day)) throw new Error(`${e.day} already has a record: use Edit on it`)
+    await api.json('/api/attendance/manual', { person_id: single.value.id, day: e.day, check_in: e.in, check_out: e.out || null })
+    editMsg.value = `${single.value.name}, ${e.day}: ${e.isNew ? 'added' : 'saved'}.`
+    edit.value = null
+    await load()
+  } catch (err) { error.value = err.message }
+}
+async function removeDay(r) {
+  if (!(await ask({ title: `Delete attendance on ${r.day}?`, message: `${single.value.name}'s check-in and check-out for this day are removed.`,
+    details: ['The day may then count as absent.'], ok: 'Delete day', danger: true }))) return
+  error.value = ''
+  try {
+    await api.del(`/api/attendance/${single.value.id}/${r.day}`)
+    editMsg.value = `${single.value.name}, ${r.day}: deleted.`
+    await load()
+  } catch (err) { error.value = err.message }
+}
 const ppeText = (p) => (p ? PPE_ITEMS.filter((i) => i.key in p).map((i) => `${p[i.key] ? '✔' : '✘'} ${i.label}`).join(' · ') : 'No PPE check')
 
 onMounted(async () => {
@@ -192,10 +220,19 @@ watch([range, selected], load, { deep: true })
         </div>
 
         <div v-if="single" class="panel">
-          <h3>{{ single.name }}: log</h3>
+          <div class="loghead"><h3>{{ single.name }}: log</h3><button class="ghost tiny" @click="startAdd">+ Add a day</button></div>
+          <form v-if="edit" class="editrow" @submit.prevent="saveEdit">
+            <b>{{ edit.isNew ? 'Add a day' : 'Edit ' + edit.day }}</b>
+            <label v-if="edit.isNew">Date<input v-model="edit.day" type="date" :max="today" required /></label>
+            <label>In<input v-model="edit.in" type="time" required /></label>
+            <label>Out<input v-model="edit.out" type="time" /></label>
+            <button class="tiny" type="submit">Save</button><button class="ghost tiny" type="button" @click="edit = null">Cancel</button>
+            <span class="muted small">Saved as a manual entry. Leave Out empty if they have not left yet.</span>
+          </form>
+          <p v-if="editMsg" class="ok">{{ editMsg }}</p>
           <p v-if="!single.records.length" class="muted">No attendance in this range.</p>
           <div v-else class="summary-wrap"><table>
-            <thead><tr><th>Date</th><th>In</th><th>Out</th><th>Hours</th><th>Source</th><th>PPE (required items)</th><th>Photo / video</th></tr></thead>
+            <thead><tr><th>Date</th><th>In</th><th>Out</th><th>Hours</th><th>Source</th><th>PPE (required items)</th><th>Photo / video</th><th></th></tr></thead>
             <tbody>
               <tr v-for="r in single.records" :key="r.day">
                 <td>{{ r.day }}</td>
@@ -207,6 +244,10 @@ watch([range, selected], load, { deep: true })
                   <button v-if="r.proof_in" class="ghost tiny" @click="showProof(single, r, 'in')">In</button>
                   <button v-if="r.proof_out" class="ghost tiny" @click="showProof(single, r, 'out')">Out</button>
                   <span v-if="!r.proof_in && !r.proof_out" class="muted">–</span>
+                </td>
+                <td class="nowrap">
+                  <button class="ghost tiny" title="Edit check-in / check-out time" @click="startEdit(r)">Edit</button>
+                  <button class="danger tiny" title="Delete this day" @click="removeDay(r)">Delete</button>
                 </td>
               </tr>
             </tbody>
@@ -253,6 +294,10 @@ watch([range, selected], load, { deep: true })
 .nav.dates input { min-width: 0; }
 .csv { margin-left: auto; }
 .nowrap { white-space: nowrap; }
+.loghead { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.editrow { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin: 8px 0 12px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
+.editrow label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+.small { font-size: 12px; }
 button.tiny { padding: 4px 10px; font-size: 12px; margin-right: 4px; }
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,.7); display: flex; align-items: center; justify-content: center; z-index: 100; padding: 16px; }
 .modal-box { max-width: min(900px, 100%); width: auto; margin: 0; }

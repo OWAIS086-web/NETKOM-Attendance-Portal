@@ -70,3 +70,23 @@ def test_text_message_translated():
     m = to_incoming_text(client(), ev)
     assert (m.text, m.sender_phone) == ('hi', '923001234567')
     assert to_incoming_text(client(), event(image=False)) is None
+
+
+def test_lookup_numbers_in_bulk(monkeypatch):
+    from types import SimpleNamespace as NS
+    from bot import wa_adapter
+    monkeypatch.setattr(wa_adapter.time, "sleep", lambda s: None)
+    calls = {"is_on": [], "info": 0}
+
+    class Client:
+        def is_on_whatsapp(self, *numbers):
+            calls["is_on"].append(len(numbers))
+            return [NS(Query=n, IsIn=not n.endswith("0"), JID=n) for n in numbers if not n.endswith("5")]
+
+        def get_user_info(self, *jids):
+            calls["info"] += 1
+    phones = [f"9715000000{i:02d}" for i in range(90)]
+    out = wa_adapter.lookup_numbers(Client(), phones)
+    assert calls["is_on"] == [40, 40, 10] and calls["info"] == 3               # 3 requests for 90 numbers
+    assert out["971500000001"] is True and out["971500000010"] is False
+    assert "971500000005" not in out                                            # no answer: unknown, still sent to

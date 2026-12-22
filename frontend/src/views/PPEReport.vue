@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
 import { api, ymd, download, PPE_ITEMS } from '../api'
+import { ask } from '../dialog'
 
 const start = ref(ymd(new Date(Date.now() - 6 * 864e5)))
 const end = ref(ymd(new Date()))
@@ -18,6 +19,23 @@ async function load() {
 }
 const pct = (a, b) => (b ? Math.round((100 * a) / b) : 0)
 const excel = () => download(`/api/reports/ppe.xlsx?${query.value}`, `ppe_${start.value}_${end.value}.xlsx`).catch((e) => (error.value = e.message))
+
+const done = ref('')
+// HR checked the photo: "Mark OK" corrects a wrong detection, "Delete" removes the PPE result (the check-in stays)
+async function fixPpe(v, ok) {
+  const sure = ok
+    ? await ask({ title: 'Mark PPE as OK?', message: `${v.name}, ${v.day}: every checked item is set to worn (a wrong detection).`, ok: 'Mark OK' })
+    : await ask({ title: 'Delete this PPE result?', message: `${v.name}'s PPE result for ${v.day} is removed from the report.`,
+      details: ['The check-in itself stays in Attendance.'], ok: 'Delete', danger: true })
+  if (!sure) return
+  error.value = ''; done.value = ''
+  try {
+    if (ok) await api.put(`/api/reports/ppe/${v.person_id}/${v.day}`, { ok: true })
+    else await api.del(`/api/reports/ppe/${v.person_id}/${v.day}`)
+    done.value = `${v.name}, ${v.day}: ${ok ? 'marked OK' : 'PPE result deleted'}.`
+    await load()
+  } catch (e) { error.value = e.message }
+}
 
 onMounted(load)
 watch([start, end], load)
@@ -61,12 +79,17 @@ watch([start, end], load)
       <h3>Who was missing PPE ({{ rep.violations.length }})</h3>
       <p v-if="!rep.violations.length" class="ok">Nobody. Everyone had full PPE.</p>
       <table v-else>
-        <thead><tr><th>Date</th><th>Time</th><th>Name</th><th>Code</th><th>Missing</th></tr></thead>
+        <thead><tr><th>Date</th><th>Time</th><th>Name</th><th>Code</th><th>Missing</th><th></th></tr></thead>
         <tbody><tr v-for="v in rep.violations" :key="v.day + v.person_id">
           <td>{{ v.day }}</td><td>{{ v.check_in.slice(11, 16) }}</td><td>{{ v.name }}</td><td>{{ v.employee_code }}</td>
           <td><span v-for="m in v.missing" :key="m" class="badge bad">{{ label[m] }}</span></td>
+          <td class="nowrap">
+            <button class="ghost tiny" title="The photo shows full PPE: correct the result" @click="fixPpe(v, true)">Mark OK</button>
+            <button class="danger tiny" title="Remove this PPE result from the report" @click="fixPpe(v, false)">Delete</button>
+          </td>
         </tr></tbody>
       </table>
+      <p v-if="done" class="ok">{{ done }}</p>
     </div>
   </template>
 </template>
@@ -77,6 +100,8 @@ watch([start, end], load)
 .stat small { color: var(--muted); text-transform: uppercase; font-size: 11px; letter-spacing: 1px; }
 .stat b { font-size: 28px; }
 .scroll { overflow-x: auto; }
+.nowrap { white-space: nowrap; }
+button.tiny { padding: 4px 10px; font-size: 12px; margin-right: 4px; }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); font-size: 14px; white-space: nowrap; }
 .badge { margin-right: 4px; }

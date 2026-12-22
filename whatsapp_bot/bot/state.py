@@ -22,6 +22,8 @@ class StateStore:
             CREATE TABLE IF NOT EXISTS convo(phone TEXT PRIMARY KEY, topic TEXT, ts REAL,
                                              followups INTEGER DEFAULT 0, follow_ts REAL);
             CREATE TABLE IF NOT EXISTS app_sent(key TEXT PRIMARY KEY, ts REAL);
+            CREATE TABLE IF NOT EXISTS wa_contacts(phone TEXT PRIMARY KEY, name TEXT, ts REAL);
+            CREATE TABLE IF NOT EXISTS saved_contacts(phone TEXT PRIMARY KEY, name TEXT, ts REAL);
             CREATE TABLE IF NOT EXISTS group_msgs(chat TEXT, id TEXT, ts REAL, from_me INTEGER,
                                                   PRIMARY KEY(chat, id));
             """
@@ -106,6 +108,46 @@ class StateStore:
         if phone:
             with self._lock:
                 self._db.execute("INSERT OR REPLACE INTO contacts VALUES(?,?)", (phone, ts or time.time()))
+
+    def save_wa_contact(self, phone: str, name: str, ts: float) -> None:
+        """A private chat found in WhatsApp when the QR code was scanned, where the person wrote to the bot:
+        their number and name. They count as having written (touch)."""
+        if not phone:
+            return
+        with self._lock:
+            self._db.execute("INSERT INTO wa_contacts VALUES(?,?,?) ON CONFLICT(phone) DO UPDATE SET "
+                             "name=COALESCE(NULLIF(excluded.name,''), wa_contacts.name), ts=MAX(ts, excluded.ts)",
+                             (phone, name or "", ts))
+            row = self._db.execute("SELECT ts FROM contacts WHERE phone=?", (phone,)).fetchone()
+            if row is None or (row[0] or 0) < ts:
+                self._db.execute("INSERT OR REPLACE INTO contacts VALUES(?,?)", (phone, ts))
+
+    def saved_contact(self, phone: str) -> str | None:
+        """The name this number is saved under in the bot phone's contacts (None: not saved)."""
+        with self._lock:
+            row = self._db.execute("SELECT name FROM saved_contacts WHERE phone=?", (phone,)).fetchone()
+        return row[0] if row else None
+
+    def replace_saved_contacts(self, contacts: dict[str, str]) -> None:
+        """The bot phone's saved contacts {phone: name}, replacing the last list (a deleted contact is dropped)."""
+        now = time.time()
+        with self._lock:
+            self._db.execute("BEGIN")
+            self._db.execute("DELETE FROM saved_contacts")
+            self._db.executemany("INSERT OR REPLACE INTO saved_contacts VALUES(?,?,?)",
+                                 [(p, n, now) for p, n in contacts.items() if p])
+            self._db.execute("COMMIT")
+
+    def wa_contacts(self) -> list[tuple[str, str, float]]:
+        """[(phone, name, last message time)] of the chats found in WhatsApp, newest first."""
+        with self._lock:
+            return self._db.execute("SELECT phone, name, ts FROM wa_contacts ORDER BY ts DESC").fetchall()
+
+    def chatted(self, phone: str) -> bool:
+        """Wrote to the bot at least once (a message seen live, or a chat found in WhatsApp)."""
+        with self._lock:
+            return bool(self._db.execute("SELECT 1 FROM contacts WHERE phone=? UNION ALL "
+                                         "SELECT 1 FROM wa_contacts WHERE phone=? LIMIT 1", (phone, phone)).fetchone())
 
     def last_contact(self, phone: str) -> float | None:
         with self._lock:

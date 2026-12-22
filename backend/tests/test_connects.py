@@ -10,7 +10,7 @@ from tests.test_bot_features import client, db, people  # noqa: F401  (fixtures)
 
 LISTS = {"success": True, "date": "x",
          "notMarked": [{"resourceID": 7, "name": "Ali Khan", "phoneNumber": "+92 300 111 1111"}],
-         "pendingCheckout": [{"resourceID": 9, "name": "Sara Noor", "phoneNumber": "03002222222"}]}
+         "pendingCheckout": [{"resourceID": 9, "name": "Sara Noor", "whatsAppNumber": "03002222222"}]}
 
 
 @pytest.fixture

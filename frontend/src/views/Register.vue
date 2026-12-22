@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { api } from '../api'
+import { ask } from '../dialog'
 import Avatar from '../components/Avatar.vue'
 import BulkRegister from '../components/BulkRegister.vue'
 
@@ -114,8 +115,21 @@ function addPhoto(p) {
   code.value = p.employee_code || ''
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
+// Edit a person's name / employee code in place
+const editing = ref(null)            // { id, name, code }
+const editErr = ref('')
+const startEdit = (p) => { editing.value = { id: p.id, name: p.name, code: p.employee_code || '' }; editErr.value = '' }
+async function saveEdit() {
+  editErr.value = ''
+  try {
+    await api.put(`/api/people/${editing.value.id}`, { name: editing.value.name, employee_code: editing.value.code })
+    editing.value = null
+    await load()
+  } catch (e) { editErr.value = e.message }
+}
 async function remove(p) {
-  if (!confirm(`Delete ${p.name} and all their attendance records?`)) return
+  if (!(await ask({ title: `Delete ${p.name}?`, message: 'Their face photos and all their attendance records are deleted.',
+    ok: 'Delete person', danger: true }))) return
   await api.del(`/api/people/${p.id}`)
   await load()
 }
@@ -205,12 +219,19 @@ onBeforeUnmount(() => { clearInterval(timer); if (preview.value) URL.revokeObjec
     <transition-group name="card" tag="div" class="cards">
       <div v-for="(p, i) in filtered" :key="p.id" class="card" :style="{ '--i': Math.min(i, 20) }">
         <Avatar :id="p.id" :name="p.name" :has-photo="p.has_photo" :size="56" :version="version" />
-        <div class="info">
+        <form v-if="editing && editing.id === p.id" class="info edit" @submit.prevent="saveEdit">
+          <input v-model="editing.name" placeholder="Name" maxlength="100" required aria-label="Name" />
+          <input v-model="editing.code" placeholder="Employee code" maxlength="50" aria-label="Employee code" />
+          <span v-if="editErr" class="err">{{ editErr }}</span>
+          <span class="row"><button class="small" type="submit">Save</button><button class="ghost small" type="button" @click="editing = null">Cancel</button></span>
+        </form>
+        <div v-else class="info">
           <b>{{ p.name }}</b>
           <span class="muted">{{ p.employee_code || 'No code' }}</span>
           <span class="samples"><i v-for="n in Math.min(p.samples, 5)" :key="n" /> {{ p.samples }} sample{{ p.samples > 1 ? 's' : '' }}</span>
         </div>
         <div class="acts">
+          <button class="ghost small" title="Edit name or code" @click="startEdit(p)">Edit</button>
           <button class="ghost small" title="Add another photo" @click="addPhoto(p)">+ Photo</button>
           <button class="danger small" title="Delete" @click="remove(p)">Delete</button>
         </div>
@@ -220,6 +241,9 @@ onBeforeUnmount(() => { clearInterval(timer); if (preview.value) URL.revokeObjec
 </template>
 
 <style scoped>
+.info.edit { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }
+.info.edit input { width: 100%; min-width: 0; padding: 6px 10px; }
+.info.edit .row { display: flex; gap: 6px; }
 .page-title h1 { font-size: clamp(20px, 3vw, 26px); margin: 0 0 4px; }
 .page-title { margin-bottom: 14px; }
 .steps { list-style: none; display: flex; gap: 8px; padding: 0; margin: 0 0 16px; }

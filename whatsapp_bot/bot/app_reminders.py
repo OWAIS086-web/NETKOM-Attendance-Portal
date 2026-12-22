@@ -6,6 +6,9 @@ only the first app_reminder_rounds of them) the bot sends each of them one Whats
 
 * Everyone ConnectsPlus lists as present ("pendingCheckout": checked in, not out) gets only a check-out
   reminder, once a day at the portal's check_out time.
+* Reminders go only to people who wrote to the bot themselves at least once (the portal's Saved contacts
+  page: QR-scan / Sync chats, messages seen live, portal chat history). A number that is only saved in the
+  bot phone's contacts is not enough: messaging people who never wrote is what gets a number banned.
 * People on the bot's employee list are left out: the portal already reminds them (it knows their leave
   and their own reminder times).
 * Phone numbers in ConnectsPlus are often local (0521234567, 521234567): they get DEFAULT_COUNTRY_CODE.
@@ -37,6 +40,11 @@ def intl_phone(raw: str, country_code: str) -> str:
     return digits if 10 <= len(digits) <= 15 else ""
 
 
+def person_phone(p: dict) -> str:
+    """The person's number from a ConnectsPlus row: "whatsAppNumber" (current API) or "phoneNumber" (older)."""
+    return str(p.get("whatsAppNumber") or p.get("phoneNumber") or "")
+
+
 def _hhmm(value: str) -> dtime | None:
     m = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", (value or "").strip())
     return dtime(int(m.group(1)), int(m.group(2))) if m else None
@@ -54,13 +62,16 @@ def due_round(now: datetime, times: list[str], window_min: int) -> tuple[int, in
     return None
 
 
-def text(name: str, app: str, i: int, count: int) -> str:
+def text(name: str, app: str, i: int, count: int, at: dtime | None = None) -> str:
+    """The check-in reminder: "good morning, please check in" for a first round before 11:00, otherwise
+    "your check-in is missing" (e.g. the single 12:00 reminder)."""
     first = (name or "").strip().split()[0].title() if (name or "").strip() else "there"
-    if i == 0:
-        msg = f"⏰ Hi {first}, your check-in for today is missing on *{app}*. Please check in on *{app}*."
+    if i == 0 and (at is None or at < dtime(11, 0)):
+        msg = (f"⏰ Good morning {first}! Please mark your *check-in* on *{app}* as you start your day, "
+               "so your attendance is marked.")
     else:
-        msg = (f"⏰ Reminder {i + 1} of {count}: {first}, your check-in for today is still missing on *{app}*. "
-               "Please check in now, otherwise today counts as absent.")
+        msg = (f"⏰ {first}, your *check-in is missing* for today on *{app}*. Please check in now, "
+               "otherwise today counts as absent.")
     return msg + "\n\n_Problem with the app, or on leave today? Please tell HR or your supervisor._"
 
 
@@ -90,8 +101,18 @@ class ConnectsPlus:
         return data
 
     def not_marked(self) -> list[dict]:
-        """[{"resourceID", "name", "phoneNumber"}] of people with no check-in today."""
+        """[{"resourceID", "name", "whatsAppNumber"}] of people with no check-in today."""
         return list(self._lists().get("notMarked") or [])
+
+    def lists(self) -> tuple[list[dict], list[dict]]:
+        """(notMarked, pendingCheckout) in one request."""
+        data = self._lists()
+        return list(data.get("notMarked") or []), list(data.get("pendingCheckout") or [])
+
+    def everyone(self) -> list[dict]:
+        """Both lists (one request): everyone ConnectsPlus has today, with name and WhatsApp number."""
+        data = self._lists()
+        return list(data.get("notMarked") or []) + list(data.get("pendingCheckout") or [])
 
     def pending_checkout(self) -> list[dict]:
         """People present today: checked in on ConnectsPlus, not checked out yet."""

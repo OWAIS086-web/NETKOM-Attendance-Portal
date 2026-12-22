@@ -197,6 +197,22 @@ class HelpRequest(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class GuestRequest(Base):
+    """A request from a WhatsApp number that is not a registered person (leave, login, problem...): kept by
+    phone and the name saved on the bot phone. HR contacts them and marks it done."""
+    __tablename__ = "guest_requests"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    phone: Mapped[str] = mapped_column(String(20), index=True)
+    name: Mapped[str] = mapped_column(String(100), default="")
+    kind: Mapped[str] = mapped_column(String(20), default="problem")   # leave | login | problem | app_checkin | reminder
+    note: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    status: Mapped[str] = mapped_column(String(10), default="pending")   # pending | approved | rejected | noted
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reply: Mapped[str | None] = mapped_column(String(500), nullable=True)         # HR's decision, for the bot
+    reply_sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class LoginFailure(Base):
     """One failed HR login. Kept in the database so the lockout holds across workers and hosts."""
     __tablename__ = "login_failures"

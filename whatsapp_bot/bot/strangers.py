@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-COMPANY = "Connect"
+COMPANY = "Netkom"                     # the company; its attendance app is "Connect"
 
 GREETING, ADD_ME, HR_CONTACT, WHO, EMPLOYEE, JOB, ATTENDANCE, THANKS, HOW_ARE_YOU, OFF_TOPIC, NAME, OTHER = (
     "greeting", "add_me", "hr_contact", "who", "employee", "job", "attendance", "thanks", "how_are_you",
@@ -82,7 +82,7 @@ def reply(text: str, bot: str, hr_contact: str = "", media: str = "") -> str:
     t = normalise(text)
     salam = any(w in t for w in ("salam", "assalam", "asalam", "aoa", "slam"))
     if intent == OFF_TOPIC:
-        return (f"🙏 I'm *{bot}*, an attendance assistant for {COMPANY} employees. I can only help with "
+        return (f"🙏 I'm *{bot}*, the AI assistant for {COMPANY} employees. I can only help with "
                 "work and attendance, so I can't answer that.\n\nIf you need help with attendance, just tell me.")
     if intent == HR_CONTACT:
         if hr:
@@ -102,24 +102,24 @@ def reply(text: str, bot: str, hr_contact: str = "", media: str = "") -> str:
     if intent == EMPLOYEE:
         return (f"👋 Welcome! Your number is not on the {COMPANY} employee list yet.\n\n{register}")
     if intent == JOB:
-        return (f"🙏 I'm *{bot}*, the attendance assistant for {COMPANY} employees, so I can't help with jobs or "
+        return (f"🙏 I'm *{bot}*, the AI assistant for {COMPANY} employees, so I can't help with jobs or "
                 f"applications. Please contact the {COMPANY} office directly.")
     if intent == WHO:
-        return (f"🤖 I'm *{bot}*, the WhatsApp attendance assistant for {COMPANY} employees: they check in and "
+        return (f"🤖 I'm *{bot}*, the AI assistant for {COMPANY} employees: they check in and "
                 "out here, ask for leave and get help with the attendance app.\n\n"
                 f"This number is not registered as a {COMPANY} employee. {register}")
     if intent == ATTENDANCE:
         return (f"📋 I can only mark attendance for registered {COMPANY} employees, and this number is not on "
                 f"the list yet.\n\n{register}")
     if intent == HOW_ARE_YOU:
-        return (f"😊 I'm fine, thank you! I'm *{bot}*, the attendance assistant for {COMPANY} employees. "
+        return (f"😊 I'm fine, thank you! I'm *{bot}*, the AI assistant for {COMPANY} employees. "
                 "How can I help you?")
     if intent == THANKS:
         return "👍 You're welcome! Message me any time if you need help with attendance."
     if intent == GREETING:
         hello = "Wa Alaikum Assalam" if salam else "Hello"
-        return (f"👋 {hello}! I'm *{bot}*, the attendance assistant for {COMPANY} employees.\n\n"
+        return (f"👋 {hello}! I'm *{bot}*, the AI assistant for {COMPANY} employees.\n\n"
                 f"I see this number is not registered as a {COMPANY} employee yet, so I can't mark attendance "
                 f"for it. {register}")
-    return (f"🙏 I'm *{bot}*, the attendance assistant for {COMPANY} employees. I'm not sure I understood, "
+    return (f"🙏 I'm *{bot}*, the AI assistant for {COMPANY} employees. I'm not sure I understood, "
             f"and this number is not registered as a {COMPANY} employee yet.\n\n{register}")

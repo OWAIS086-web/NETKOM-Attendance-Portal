@@ -17,6 +17,7 @@ def test_incoming_and_replies_are_logged(handler, backend):
 def test_reminders_are_logged(handler, backend):
     handler._sleep = lambda s: None
     backend.outbox = {"contact_days": 0, "messages": [{"id": 1, "person_id": 7, "phone": PHONE, "text": "⏰ check in"}]}
+    handler.state.touch(PHONE)              # chatted with the bot once: may be reminded
     handler.run_outbox(lambda p, t: None, lambda p, d, c: None)
     e = handler.chatlog._queue[-1]
     assert (e["phone"], e["direction"], e["kind"], e["text"]) == (PHONE, "out", "image", "⏰ check in")
