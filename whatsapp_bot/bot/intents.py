@@ -64,7 +64,8 @@ PHRASES = {
                "instructions", "i don't know", "i dont know", "samajh nahi", "pata nahi", "need help", "help me"],
     ATTENDANCE: ["check in", "check-in", "checkin", "check out", "check-out", "checkout", "mark attendance",
                  "my attendance", "attendance lagani", "haziri", "hazri", "i am here", "reached", "pohanch",
-                 "punch in", "punch out", "sign in"],
+                 "punch in", "punch out", "sign in", "sign out", "going home", "leaving now", "leaving office",
+                 "duty khatam", "shift khatam", "shift over", "done for today", "ghar ja"],
     REMIND: ["remind me", "reminder time", "stop reminder", "stop reminders", "reminders off", "change reminder"],
     APP_CHECKED_IN: ["checked in on the app", "check in on the app", "checked in on app", "check in on app",
                      "checkin on app", "checked in on connectsplus", "already check", "already mark",
@@ -87,7 +88,8 @@ PHRASES = {
               "attendance lagi", "attendance lag gayi", "attendance lag gai", "haziri lagi", "hazri lagi",
               "haziri lag gayi", "hazri lag gayi", "mark hui", "mark ho gayi", "mark hogayi", "lagi ya nahi",
               "lagi hai ya", "hui ya nahi", "verify my", "can you check", "could you check"],
-    CHAT: ["i love you", "love you", "luv you", "love u", "miss you", "miss u", "i like you", "marry me",
+    CHAT: ["i love you", "love you", "love it", "loved it", "love this", "love that", "i love it", "lovely",
+           "love u too", "love you too", "so sweet", "too good", "very nice", "so nice", "mashallah", "masha allah", "luv you", "love u", "miss you", "miss u", "i like you", "marry me",
            "you are good", "you are very good", "you are great", "you are nice", "you are the best", "you are amazing",
            "you are smart", "good bot", "nice bot", "good job", "well done", "great job", "nice work",
            "who are you", "who r u", "what are you", "what is your name", "what's your name", "your name",
@@ -122,7 +124,8 @@ WORDS = {
                  "video": 1, "in": 0, "out": 0},
     APP_CHECKED_IN: {"connectsplus": 2},
     CONFIRM: {"confirm": 2, "confirmation": 2, "verify": 2},
-    CHAT: {"bye": 3, "byebye": 3, "gn": 2, "❤": 3, "❤️": 3, "😘": 3, "😍": 3, "lol": 2, "haha": 2, "hahaha": 2},
+    CHAT: {"wow": 3, "awesome": 3, "amazing": 3, "superb": 3, "excellent": 3, "mashallah": 3, "zabardast": 3,
+           "kamaal": 3, "kamal": 2, "bohat": 0, "😂": 3, "🤣": 3, "😄": 2, "bye": 3, "byebye": 3, "gn": 2, "❤": 3, "❤️": 3, "😘": 3, "😍": 3, "lol": 2, "haha": 2, "hahaha": 2},
     THANKS: {"thankyou": 3, "thanku": 3, "thanx": 3, "thnx": 3, "thnks": 3, "thanks": 3, "tnx": 3, "ty": 2,
              "shukran": 3, "jazakallah": 3, "jazakallahkhair": 3, "meharbani": 3, "mehrbani": 3, "thank": 2, "shukriya": 3, "shukria": 3, "thx": 3, "ok": 1, "okay": 1, "done": 1},
     FEELING: {"fine": 2, "good": 1, "theek": 2, "thik": 2, "alhamdulillah": 3, "great": 1, "well": 1},
@@ -150,10 +153,60 @@ def fixed(text: str) -> bool:
         (NEGATIONS - {"problem", "issue"}) & set(t.split())
 
 
+# Spelling: common short forms, and typos of the words that matter most (one or two letters off)
+SHORT = {"chek": "check", "chk": "check", "chck": "check", "cheak": "check", "chec": "check", "chekc": "check",
+         "u": "you", "r": "are", "ur": "your", "pls": "please", "plz": "please", "plzz": "please", "wanna": "want to",
+         "attnd": "attendance", "atd": "attendance", "att": "attendance", "pswd": "password", "pwd": "password",
+         "pasword": "password", "msg": "message", "chkin": "checkin", "chkout": "checkout", "chekin": "checkin",
+         "chekout": "checkout", "chckin": "checkin", "chckout": "checkout", "checkot": "checkout"}
+VOCAB = ("check", "checkout", "checkin", "attendance", "present", "confirm", "password", "problem", "working", "location",
+         "connectsplus", "register", "reminder", "remind", "selfie", "marked", "absent", "forgot", "username",
+         "holiday", "hospital", "thanks", "thankyou", "shukriya", "assalamualaikum")
+
+
+def _distance(a: str, b: str, limit: int) -> int:
+    """Edit distance (two swapped letters count as one), giving up (limit + 1) once it is clearly more."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    before, prev = None, list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            d = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
+            if before is not None and i > 1 and j > 1 and ca == b[j - 2] and a[i - 2] == cb:
+                d = min(d, before[j - 2] + 1)
+            cur.append(d)
+        if min(cur) > limit:
+            return limit + 1
+        before, prev = prev, cur
+    return prev[-1]
+
+
+def _spell(word: str) -> str:
+    if word in SHORT:
+        return SHORT[word]
+    if len(word) < 5 or word in VOCAB or not word.isalpha():
+        return word
+    limit = 1 if len(word) < 8 else 2
+    best = min(VOCAB, key=lambda v: _distance(word, v, limit))
+    return best if _distance(word, best, limit) <= limit and best[0] == word[0] else word
+
+
 def normalise(text: str) -> str:
     text = text.lower().replace("’", "'")
     text = re.sub(r"[^\w'?\- ]+", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\b(check|punch|sign|log)-(in|out)\b", r"\1 \2", text)
+    return " ".join(_spell(w) for w in text.split())
+
+
+OUT_PHRASES = ("checkout", "check out", "punch out", "sign out", "going home", "leaving now", "leaving office",
+               "ghar ja", "chutti ho", "off ho", "duty khatam", "shift khatam", "shift over", "done for today")
+
+
+def wants_checkout(text: str) -> bool:
+    """ "I want checkout", "chekout pls", "going home": they want to check out (not in)."""
+    t = f" {normalise(text)} "
+    return any(f" {p} " in t or (" " in p and p in t) for p in OUT_PHRASES)
 
 
 def _near(word: str, target: str) -> bool:
@@ -242,3 +295,39 @@ def chat_kind(text: str) -> str:
     if any(w in t for w in (" lol", " haha")):
         return "laugh"
     return "praise"
+
+
+ABOUT = {   # questions about the bot's people: answered before anything else
+    "developer": ("developer kaun", "developer kon", "developers kaun", "developers kon", "who is the developer",
+                  "who is your developer", "who are your developers", "who developed you", "who coded you",
+                  "who programmed you", "tumhara developer", "apka developer", "aapka developer", "kis ne develop",
+                  "kisne develop", "kis ne code", "your developer", "your developers"),
+    "bilal": ("bilal kaun", "bilal kon", "who is bilal", "who's bilal", "bilal who", "bilal ke bare", "bilal ka number",
+              "bilal ko jante", "bilal the great kaun", "bilal the great kon", "bilal akbar kaun", "bilal akbar kon"),
+    "creator": ("who made you", "who created you", "who built you", "who make you", "who create you", "your creator",
+                "who is your creator", "who is your owner", "your owner", "who owns you", "whose vision", "kis ka vision",
+                "kiska vision", "kis ki vision", "kis ne banaya", "kisne banaya", "kis na banaya", "kisna banaya",
+                "kis ne bnaya", "kisne bnaya", "tumhe kis", "tumhein kis", "tum ko kis", "tumko kis", "apko kis",
+                "aapko kis", "aap ko kis", "banaya kis ne", "banaya kisne", "creator kaun", "creator kon",
+                "malik kaun", "owner kaun"),
+}
+
+
+def about(text: str) -> str | None:
+    """ "who made you" -> creator, "bilal kaun hai" -> bilal, "developer kaun hai" -> developer, else None."""
+    t = f" {normalise(text)} "
+    for kind, phrases in ABOUT.items():
+        if any(p in t for p in phrases):
+            return kind
+    return None
+
+
+JOKE_WORDS = ("joke", "jokes", "lateefa", "latifa", "lateefay", "latifay", "chutkula", "chutkule", "mazaq", "mazak",
+              "make me laugh", "hasao", "hansao", "hasa do", "hansa do", "kuch funny", "something funny",
+              "tell me something funny", "fun karo")
+
+
+def wants_joke(text: str) -> bool:
+    """ "tell me a joke", "joke sunao", "koi lateefa", or a laugh ("haha", "lol", 😂): answer with a joke."""
+    t = f" {normalise(text)} "
+    return any(f" {w}" in t for w in JOKE_WORDS) or (classify(text) == CHAT and chat_kind(text) == "laugh")

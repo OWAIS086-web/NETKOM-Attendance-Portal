@@ -35,7 +35,7 @@ from pathlib import Path
 from datetime import date, datetime
 from typing import Callable
 
-from . import app_reminders, commands, guide, intents, problems, strangers
+from . import app_reminders, commands, guide, intents, jokes, problems, strangers
 
 from .chatlog import ChatLog
 from .api_client import ApiAuthError, ApiError, AttendanceApi, ImageRejected
@@ -74,6 +74,7 @@ class IncomingImage:
     typing: Callable[[bool], None] = _noop       # show / hide "typing..."
     is_video: bool = False
     duration_s: int = 0
+    send_sticker: Callable[[bytes], None] | None = None      # animated WebP sticker to this chat
     group_name: str = ""            # for group messages: the group's name (subject)
 
 
@@ -89,6 +90,7 @@ class IncomingText:
     typing: Callable[[bool], None] = _noop
     send_image: Callable[[bytes, str], None] | None = None   # (image, caption) to this chat
     timestamp: float = 0.0          # unix seconds when it was sent (0: unknown)
+    send_sticker: Callable[[bytes], None] | None = None      # animated WebP sticker to this chat
 
 
 @dataclass
@@ -117,6 +119,29 @@ SETTINGS_TTL_S = 120
 GROUP_MAX_AGE_S = 24 * 3600        # group photos older than this (e.g. after a long outage) are skipped
 LOGO = Path(__file__).resolve().parent / "assets" / "rehnuma.jpg"            # square: WhatsApp profile photo
 BANNER = Path(__file__).resolve().parent / "assets" / "rehnuma_banner.jpg"    # wide: with greetings and reminders
+
+
+STICKER_DIR = Path(__file__).parent / "assets" / "stickers"   # <group>_<n>.webp, made by tools/make_stickers.py
+_stickers: dict[str, list[Path]] = {}
+
+# reply (the status the handler returns) -> sticker group
+STATUS_STICKER = {
+    "thanks": "thanks", "clarify": "unclear", "unclear": "unclear",
+    "already_present": "present", "confirmed_present": "present", "already_checked_out": "present",
+    "already_checked_in": "checkedin", "confirmed_checked_in": "checkedin", "app_checked_in": "checkedin",
+    "confirmed_not_marked": "notyet", "checkout_not_checked_in": "notyet", "app_not_marked": "notyet",
+    "checkout_help": "checkout", "leave_asked": "leave", "leave_requested": "leave",
+    "problem_asked": "problem", "problem_forwarded": "problem", "marked": "marked", "checked_out": "workdone",
+    "registered": "registered",
+    "joke": "laugh", "hello_again": "laugh", "about_creator": "creator", "about_bilal": "bilal", "about_developer": "developer",
+}
+
+
+def stickers(group: str) -> list[Path]:
+    """The stickers of one group (hello, salam, thanks, love, unclear, ...)."""
+    if group not in _stickers:
+        _stickers[group] = sorted(STICKER_DIR.glob(f"{group}_*.webp"))
+    return _stickers[group]
 
 
 def banner() -> bytes | None:
@@ -192,6 +217,9 @@ class AttendanceHandler:
         self._lookup = None                       # lookup(phones) -> {phone: on WhatsApp?}, from the adapter
         self._on_wa: dict[str, tuple[str, bool]] = {}   # phone -> (day, on WhatsApp?), looked up once a day
         self._senders_day = ""
+        self._last_joke: dict[str, str] = {}                  # phone -> last joke told (never twice in a row)
+        self._hellos: dict[str, list[float]] = {}              # phone -> when they said hello lately
+        self._last_sticker: dict[str, Path] = {}             # phone -> the sticker sent last (never twice in a row)
         self._here_today: dict[str, str] = {}    # last 9 digits -> day they checked in with a photo here
         self._contacts_next = 0.0                 # the bot phone's contacts are read again after this time                    # day the numbers that wrote to the bot were read from the portal
 
@@ -296,7 +324,9 @@ class AttendanceHandler:
         if not self._text_allowed(phone):
             return "rate_limited"
         self._safe(msg.read)
-        return self._converse(msg, phone, employee)
+        status = self._converse(msg, phone, employee)
+        self._sticker(msg, self._sticker_group(status, msg.text))
+        return status
 
     def _old(self, msg) -> bool:
         """Sent more than MAX_MESSAGE_AGE_S ago (it arrived late, e.g. while the bot was off or restarting):
@@ -333,6 +363,13 @@ class AttendanceHandler:
         head = intents.normalise(text).split()[:1]
         if head and head[0] in ("remind", "reminder", "reminders"):
             return self._remind(msg, employee)
+        who = intents.about(text)              # "who made you?", "Bilal kaun hai?", "developer kaun hai?"
+        if who:
+            self._say(msg, self._about(who, first))
+            return f"about_{who}"
+        if intents.wants_joke(text):           # "joke sunao", "haha", 😂: a joke back
+            self._say(msg, self._joke(phone, f"😄 Ye lo {first}, ek joke:"))
+            return "joke"
         intent = intents.classify(text)
         convo = self.state.convo(phone, CONVO_MAX_AGE_S)
         topic = convo["topic"] if convo else None
@@ -413,6 +450,8 @@ class AttendanceHandler:
             return self._app_checked_in(msg, employee)
         if intent == intents.FORGOT_LOGIN:
             return self._forgot_login(msg, employee)
+        if intents.wants_checkout(text) and intent in (intents.ATTENDANCE, intents.TUTORIAL, None):
+            return self._checkout_help(msg, phone, first, rules)
         if intent == intents.TUTORIAL:
             self._say(msg, self._tutorial(rules))
             return "tutorial"
@@ -439,6 +478,13 @@ class AttendanceHandler:
             self._say(msg, f"😊 Good to hear, {first}! What would you like to do?\n\n" + intents.MENU)
             return "small_talk"
         if intent == intents.GREETING:
+            now = self._now()
+            recent = [t for t in self._hellos.get(phone, []) if now - t < 15 * 60] + [now]
+            self._hellos[phone] = recent
+            if len(recent) >= 3:                 # hello, hello, hello...: a playful answer and a joke
+                self._say(msg, self._joke(phone, f"😄 {first}, aaj itne hello? Lagta hai mood acha hai! "
+                                                 "To phir ek joke suno:"))
+                return "hello_again"
             salam = any(w in intents.normalise(text) for w in ("salam", "aoa", "assalam"))
             hello = "Wa Alaikum Assalam" if salam else "Hello"
             text = (f"👋 {hello} *{first}*! I'm *{self.bot_name()}*, the AI assistant for {strangers.COMPANY} employees.\n"
@@ -458,6 +504,26 @@ class AttendanceHandler:
         self._say(msg, f"📲 Please check in on the *{self._app()}* app first.\n\n"   # attendance
                        "Problem with the app or phone? Then check in here instead:\n\n" + self._how(phone, rules))
         return "prompted"
+
+    def _checkout_help(self, msg, phone: str, first: str, rules: dict) -> str:
+        """ "I want checkout": what ConnectsPlus shows now, then how to check out."""
+        state = self._attendance_state(phone)
+        app = self._app()
+        if state == "present":
+            self._say(msg, f"✅ {first}, *{app}* already shows your attendance as done for today. Nothing more to do.")
+            return "already_checked_out"
+        if state == "not_marked":
+            self._say(msg, f"🤔 {first}, *{app}* does not show a *check-in* for you today, so there is nothing to "
+                           "check out yet. Please check in first.\n\nProblem with the app or phone? Then check in "
+                           "here instead:\n\n" + self._how(phone, rules))
+            return "checkout_not_checked_in"
+        self._say(msg, f"👋 Sure {first}! To *check out*, open *{app}* and press *Check out* (wait until it confirms)."
+                       f"\n\nProblem with the app or phone? Send me your {self._what_rules(rules)} here now and I will "
+                       "check you out.")
+        return "checkout_help"
+
+    def _what_rules(self, rules: dict) -> str:
+        return "short video" if rules.get("proof") == "video" else "selfie"
 
     def _attendance_state(self, phone: str) -> str | None:
         """Today, from ConnectsPlus: not_marked | checked_in (not out yet) | present, or None when it cannot be
@@ -507,6 +573,37 @@ class AttendanceHandler:
         return (f"🙁 Sorry to hear that, {first}. Please tell me your problem in a few words, for example:\n"
                 f"• _{self._app()} keeps crashing_\n• _no internet_\n• _location / GPS not working_\n"
                 "• _face not recognised_\n• _my phone is broken_\n• _my check-in shows absent_")
+
+    def _sticker(self, msg, group: str | None) -> None:
+        """An animated sticker after the reply, every time: a random one of the group, never the same one twice
+        in a row for a person. Settings: "stickers": false turns them off. Cosmetic: never stops the reply."""
+        send = getattr(msg, "send_sticker", None)
+        choices = stickers(group) if group else []
+        phone = msg.sender_phone or ""
+        if send is None or not choices or not self.bot_settings().get("stickers", True):
+            return
+        pick = random.choice([c for c in choices if c != self._last_sticker.get(phone)] or choices)
+        try:
+            self._throttle()
+            send(pick.read_bytes())
+            self._last_sticker[phone] = pick
+            self.chatlog.record(phone, "out", f"[sticker: {pick.stem}]", "text")
+        except Exception:   # noqa: BLE001
+            log.debug("sticker %s not sent", pick.name, exc_info=True)
+
+    def _sticker_group(self, status: str, text: str = "") -> str | None:
+        """Which sticker group fits this reply."""
+        if status == "greeted":
+            t = intents.normalise(text)
+            return "salam" if any(w in t for w in ("salam", "aoa", "assalam", "slam")) else "hello"
+        if status == "small_talk":
+            intent = intents.classify(text)
+            if intent == intents.HOW_ARE_YOU:
+                return "howareyou"
+            if intent == intents.FEELING:
+                return "happy"
+            return {"love": "love", "who": "bot", "bye": "bye", "laugh": "laugh"}.get(intents.chat_kind(text), "praise")
+        return STATUS_STICKER.get(status)
 
     def _send_logo(self, msg, caption: str) -> bool:
         """The bot's logo with the caption, as one message. False when it could not be sent (say it as text)."""
@@ -708,6 +805,25 @@ class AttendanceHandler:
                  "*Highlight Achievement* or *Grievance*.\n"
                  "4️⃣ Fill in the form and submit. Your past requests are under the 🕘 icon at the top right.")
 
+    def _joke(self, phone: str, intro: str) -> str:
+        joke = jokes.pick(self._last_joke.get(phone))
+        self._last_joke[phone] = joke
+        return f"{intro}\n\n{joke}\n\n_Kuch aur chahiye ho to batao, main hoon na!_ 🙂"
+
+    def _about(self, who: str, first: str) -> str:
+        """The people behind the bot (informal on purpose, as the team asked)."""
+        if who == "creator":
+            return ("😎 Mujhe *Bilal the Great* ne banaya hai! Ye poora unhi ka *vision* hai 🚀\n\n"
+                    f"Aur main hoon *{self.bot_name()}*, aapki madad ke liye hamesha hazir 🙂 Batao {first}, "
+                    "kya help chahiye?")
+        if who == "bilal":
+            return ("🌟 *Syed Bilal Akbar*, the one and only *Bilal the Great*! 😎\n"
+                    "Awesome level ka banda hai, full jolly aur positive vibes wala bro 🔥\n\n"
+                    "Baki details ke liye yaar unko message karlo: *+971565014979*")
+        return ("💻 Mere developers hain *Qazi Mubeen* aur *Awais* 🔥\n"
+                "Dono awesome level ke bande hain, full jolly bros 😄\n\n"
+                "Aur ye sab *Bilal the Great* ka vision hai 🚀")
+
     def _chat(self, kind: str, first: str) -> str:
         """Friendly answers to small talk; always back to what the bot can help with."""
         bot, company, app = self.bot_name(), strangers.COMPANY, self._app()
@@ -903,6 +1019,8 @@ class AttendanceHandler:
             return "old"
         try:
             status = self._process(msg, phone)
+            self._sticker(msg, STATUS_STICKER.get(status) if status in ("marked", "checked_out", "registered")
+                          else None)
         except Exception:
             log.exception("unexpected error for message %s", msg.msg_id)
             self._say(msg, "⚠️ Something went wrong. Please try again later.")
@@ -1045,6 +1163,7 @@ class AttendanceHandler:
         log.info("%s registered from WhatsApp as person %s", tag, out.get("person_id"))
         self._say(msg, f"✅ Welcome, {first}! You are now *registered* with this photo. "
                        "From now on, send a selfie here to mark your attendance.")
+        self._sticker(msg, "registered")
         self.employees.reload()
         if self.employees.lookup(phone) is None:
             return "registered"

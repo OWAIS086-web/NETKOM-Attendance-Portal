@@ -295,3 +295,70 @@ def test_confirm_my_attendance_checks_connectsplus(handler):
             raise OSError("down")
     handler.connects = Down()
     assert handler.handle_text(text_msg(handler, "is my attendance marked")) == "confirm_unavailable"
+
+
+def test_a_sticker_with_every_reply_never_the_same_twice_in_a_row(handler, backend):
+    from bot.handler import stickers
+    sent = []
+    msg = lambda t: text_msg(handler, t, send_sticker=sent.append)  # noqa: E731
+    group = {p.read_bytes(): p.stem.rsplit("_", 1)[0] for g in ("hello", "salam", "thanks", "love", "unclear", "bye")
+             for p in stickers(g)}
+    for text, want in (("Hi", "hello"), ("hello", "hello"), ("salam", "salam"), ("Hi", "hello"),
+                       ("thank you", "thanks"), ("i love you", "love"), ("love it", "love"),
+                       ("xqzv blorp", "unclear"), ("bye", "bye")):
+        before = len(sent)
+        handler._hellos.clear()                                  # (three hellos in a row get a joke: own test)
+        handler.handle_text(msg(text))
+        assert len(sent) == before + 1, text                    # every time, not once
+        assert group[sent[-1]] == want, text
+    hellos = [s for s in sent if group[s] == "hello"]
+    assert all(a != b for a, b in zip(hellos, hellos[1:]))      # never the same one twice in a row
+    backend.settings = {**backend.settings, "stickers": False}   # HR can switch them off
+    handler._settings = None
+    handler.handle_text(msg("thanks"))
+    assert len(sent) == 9
+
+
+def test_typos_and_check_out_requests(handler):
+    from bot import intents
+    assert intents.normalise("I want checkou") == "i want checkout"
+    assert intents.normalise("app not wroking") == "app not working"
+    assert intents.classify("i forgt my pasword") == intents.FORGOT_LOGIN
+    assert intents.classify("can you confrim my attendance") == intents.CONFIRM
+
+    class Lists:
+        def __init__(self, not_marked, pending):
+            self.l = (not_marked, pending)
+
+        def lists(self):
+            return self.l
+    me = {"name": "Awais", "whatsAppNumber": "923001234567"}
+    handler.connects = Lists([], [me])                    # checked in, not out: how to check out
+    assert handler.handle_text(text_msg(handler, "I want checkou")) == "checkout_help"
+    assert "*Check out*" in handler.replies[-1] and "already checked in" not in handler.replies[-1]
+    handler.connects = Lists([me], [])                    # never checked in
+    assert handler.handle_text(text_msg(handler, "chekout pls")) == "checkout_not_checked_in"
+    handler.connects = Lists([], [])                      # done for the day
+    assert handler.handle_text(text_msg(handler, "going home now")) == "already_checked_out"
+
+
+def test_who_made_you_bilal_and_developers(handler):
+    sent = []
+    ask = lambda t: handler.handle_text(text_msg(handler, t, send_sticker=sent.append))  # noqa: E731
+    assert ask("tum ko kis na banaya hn") == "about_creator" and "Bilal the Great" in handler.replies[-1]
+    assert ask("bilal kon hn") == "about_bilal" and "+971565014979" in handler.replies[-1]
+    assert ask("developer kaun hai") == "about_developer"
+    assert "Qazi Mubeen" in handler.replies[-1] and "Awais" in handler.replies[-1]
+    assert len(sent) == 3
+
+
+def test_jokes_and_hello_again_and_again(handler):
+    sent = []
+    say = lambda t: handler.handle_text(text_msg(handler, t, send_sticker=sent.append))  # noqa: E731
+    assert say("joke sunao") == "joke"
+    first = handler.replies[-1]
+    assert say("tell me a joke") == "joke" and handler.replies[-1] != first     # never the same joke twice in a row
+    assert say("hahaha") == "joke"
+    assert [say("hello"), say("hello"), say("hello")] == ["greeted", "greeted", "hello_again"]
+    assert "itne hello" in handler.replies[-1]
+    assert len(sent) == 6

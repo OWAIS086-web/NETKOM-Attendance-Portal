@@ -199,6 +199,7 @@ def to_incoming(client: NewClient, ev: MessageEv) -> IncomingImage | None:
         is_video=is_video,
         duration_s=int(img.seconds) if is_video else 0,
         group_name=group_name(client, src.Chat) if src.IsGroup and not src.IsFromMe else "",
+        send_sticker=None if src.IsGroup else (lambda data: client.send_sticker(src.Chat, data, passthrough=True)),
     )
 
 
@@ -384,6 +385,7 @@ def to_incoming_text(client: NewClient, ev: MessageEv) -> IncomingText | None:
         reply=reply, read=read, typing=typing, timestamp=_ts_seconds(ev.Info.Timestamp),
         send_image=lambda data, caption: (show_typing(client, src.Chat, caption),
                                           client.send_image(src.Chat, data, caption=caption)),
+        send_sticker=lambda data: client.send_sticker(src.Chat, data, passthrough=True),   # ready-made WebP
     )
 
 
