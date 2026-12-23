@@ -400,3 +400,15 @@ def test_menu_always_shows_the_menu_and_complaints_get_it_too(handler):
     assert say("both bekar ho bhai tum") == "complaint" and "1️⃣" in handler.replies[-1]
     assert say("xqzv blorp") == "clarify" and say("qqq zzz") == "unclear"
     assert "1️⃣" in handler.replies[-1]                         # the second "didn't understand" has the menu too
+
+
+def test_over_the_hourly_limit_one_wait_note_then_quiet(handler):
+    from bot.handler import MAX_TEXT_REPLIES_PER_HOUR
+    assert MAX_TEXT_REPLIES_PER_HOUR == 60
+    for _ in range(MAX_TEXT_REPLIES_PER_HOUR):
+        handler.handle_text(text_msg(handler, "menu"))
+    n = len(handler.replies)
+    assert handler.handle_text(text_msg(handler, "hello")) == "rate_limited"
+    assert len(handler.replies) == n + 1 and "try again in about" in handler.replies[-1]
+    assert handler.handle_text(text_msg(handler, "hello")) == "rate_limited"
+    assert len(handler.replies) == n + 1                       # told once, then quiet

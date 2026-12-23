@@ -113,7 +113,7 @@ CONVO_MAX_AGE_S = 24 * 3600        # how long the bot remembers what it asked in
 LEAVE_FOLLOW_EVERY_S = 2 * 3600    # follow up on a leave request that was not sent yet ...
 LEAVE_MAX_FOLLOWUPS = 3            # ... at most this many times,
 FOLLOW_HOURS = (8, 20)             # and only between these hours (local time)
-MAX_TEXT_REPLIES_PER_HOUR = 20
+MAX_TEXT_REPLIES_PER_HOUR = 60   # per number; then one "please wait" note, then quiet
 RULES_TTL_S = 120
 SETTINGS_TTL_S = 120
 GROUP_MAX_AGE_S = 24 * 3600        # group photos older than this (e.g. after a long outage) are skipped
@@ -219,7 +219,8 @@ class AttendanceHandler:
         self._on_wa: dict[str, tuple[str, bool]] = {}   # phone -> (day, on WhatsApp?), looked up once a day
         self._senders_day = ""
         self._last_joke: dict[str, str] = {}                  # phone -> last joke told (never twice in a row)
-        self._hellos: dict[str, list[float]] = {}              # phone -> when they said hello lately
+        self._hellos: dict[str, list[float]] = {}
+        self._waited: dict[str, float] = {}                    # phone -> when the "please wait" note was sent              # phone -> when they said hello lately
         self._last_sticker: dict[str, Path] = {}             # phone -> the sticker sent last (never twice in a row)
         self._here_today: dict[str, str] = {}    # last 9 digits -> day they checked in with a photo here
         self._contacts_next = 0.0                 # the bot phone's contacts are read again after this time                    # day the numbers that wrote to the bot were read from the portal
@@ -323,6 +324,7 @@ class AttendanceHandler:
             employee = self._guest(phone)      # not on the employee list: the same conversation as everyone
         self.state.touch(phone)
         if not self._text_allowed(phone):
+            self._wait_note(msg, phone)
             return "rate_limited"
         self._safe(msg.read)
         status = self._converse(msg, phone, employee)
@@ -964,6 +966,18 @@ class AttendanceHandler:
         self._safe(msg.read)
         self._say(msg, strangers.reply(getattr(msg, "text", "") or "", self.bot_name(),
                                        str(cfg.get("hr_contact") or ""), media))
+
+    def _wait_note(self, msg, phone: str) -> None:
+        """Over the hourly reply limit: say so once (then quiet until the hour is over), so it never looks broken."""
+        hist = self._text_log.get(phone) or []
+        if not hist or self._waited.get(phone, 0) >= hist[0]:
+            return                                   # already told during this block
+        self._waited[phone] = self._now()
+        wait_min = max(1, int((hist[0] + 3600 - self._now()) // 60) + 1)
+        self._safe(msg.read)
+        self._say(msg, f"⏳ You have sent a lot of messages in a short time, so I need a short break. "
+                       f"Please try again in about *{wait_min} minutes*. To check in, you can still send your "
+                       "selfie now. 🙂")
 
     def _text_allowed(self, key: str) -> bool:
         now = self._now()
