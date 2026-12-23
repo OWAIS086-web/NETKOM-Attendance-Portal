@@ -300,7 +300,7 @@ def dashboard(db: Session = Depends(get_db), _=Depends(current_hr)):
 # ---------------------------------------------------------------- attendance helpers
 def attach_attendance(result: dict, db: Session, source: str, *, check_location=False, lat=None, lon=None,
                       liveness: str | None = None, enforce_proof=False, proof: tuple[bytes, bool] | None = None,
-                      when: datetime | None = None, checkin_only=False):
+                      when: datetime | None = None, checkin_only=False, expect: str | None = None):
     """Record a check-in or check-out for every recognised person in the analysed image.
     A shared location (lat/lon) is stored with the record; it is not checked (sites were removed).
     With enforce_proof (WhatsApp), a photo is refused when the company rule asks for a video.
@@ -333,7 +333,7 @@ def attach_attendance(result: dict, db: Session, source: str, *, check_location=
         score = result["faces"][p["face"]]["score"] if p["face"] is not None else None
         rec, action = record_scan(db, person.id, source, score=score, ppe=rules.required_ppe(p["ppe"], rule["ppe_required"]),
                                   location=loc, liveness=liveness,
-                                  when=when, allow_checkout=not checkin_only)
+                                  when=when, allow_checkout=not checkin_only, want=expect)
         if action in ("check_in", "check_out"):
             if not phones:
                 phones.update(botapi._phones() or {0: ""})
@@ -342,6 +342,10 @@ def attach_attendance(result: dict, db: Session, source: str, *, check_location=
             if path:
                 setattr(rec, "proof_in" if action == "check_in" else "proof_out", path)
                 db.commit()
+        elif action == "already" and expect == "check_in":    # here already, but not on ConnectsPlus: send it
+            if not phones:
+                phones.update(botapi._phones() or {0: ""})
+            connects.push(phones.get(person.id), "check_in")
         info = {"person_id": person.id, "name": person.name, "action": action,
                 "newly_marked": action == "check_in", "day": rec.day.isoformat(),
                 "check_in": rec.check_in.isoformat(timespec="seconds"),
@@ -391,7 +395,8 @@ async def attendance_mark(request: Request, file: UploadFile = File(...), db: Se
                           lat: float | None = Form(None), lon: float | None = Form(None),
                           check_location: bool = Form(False), liveness_turns: int | None = Form(None),
                           enforce_proof: bool = Form(False), checkin_only: bool = Form(False),
-                          taken_at: float | None = Form(None), group_name: str | None = Form(None)):
+                          taken_at: float | None = Form(None), group_name: str | None = Form(None),
+                          expect: str | None = Form(None)):
     """Send an image (or a liveness video); every recognised person in it is checked in, or
     checked out if they checked in earlier today.
     Auth: HR bearer token, or X-API-Key header for devices.
@@ -422,7 +427,8 @@ async def attendance_mark(request: Request, file: UploadFile = File(...), db: Se
     out = attach_attendance(result, db, source, check_location=check_location, lat=lat, lon=lon,
                             liveness=("no_turn" if live.get("no_turn") else "passed") if live else "not_checked",
                             enforce_proof=enforce_proof,
-                            proof=(data, live is not None), when=when, checkin_only=checkin_only)
+                            proof=(data, live is not None), when=when, checkin_only=checkin_only,
+                            expect=expect if caller == "device" and expect in ("check_in", "check_out") else None)
     if group_name is not None and caller == "device" and live is None:
         log_group_photo(db, out, data, group_name, when or datetime.now())
     return out

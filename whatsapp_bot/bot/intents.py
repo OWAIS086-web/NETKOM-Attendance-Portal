@@ -331,3 +331,23 @@ def wants_joke(text: str) -> bool:
     """ "tell me a joke", "joke sunao", "koi lateefa", or a laugh ("haha", "lol", 😂): answer with a joke."""
     t = f" {normalise(text)} "
     return any(f" {w}" in t for w in JOKE_WORDS) or (classify(text) == CHAT and chat_kind(text) == "laugh")
+
+
+MENU_WORDS = ("menu", "manu", "menue", "options", "option list", "main menu", "1 2 3", "123 wala", "list dikhao",
+              "list do", "kya kya kar", "what can you do", "what do you do", "show options", "show me options",
+              "help menu", "start over", "restart")
+COMPLAINT_WORDS = ("bekar", "bekaar", "useless", "bakwas", "bakwaas", "faltu", "ghatiya", "stupid", "idiot", "dumb",
+                   "worst", "bad bot", "not helpful", "no help", "kuch nahi aata", "kuch nahi ata", "pagal", "nikamma",
+                   "nikama", "rubbish", "waste")
+
+
+def wants_menu(text: str) -> bool:
+    """ "menu", "i want menu like 1 2 3 wala", "what can you do": always the numbered menu."""
+    t = f" {normalise(text)} "
+    return any(f" {w} " in t or (" " in w and w in t) for w in MENU_WORDS)
+
+
+def complaint(text: str) -> bool:
+    """ "both bekar ho bhai tum", "useless bot": say sorry and show the menu."""
+    t = f" {normalise(text)} "
+    return any(f" {w}" in t for w in COMPLAINT_WORDS)

@@ -133,7 +133,7 @@ STATUS_STICKER = {
     "checkout_help": "checkout", "leave_asked": "leave", "leave_requested": "leave",
     "problem_asked": "problem", "problem_forwarded": "problem", "marked": "marked", "checked_out": "workdone",
     "registered": "registered",
-    "joke": "laugh", "hello_again": "laugh", "about_creator": "creator", "about_bilal": "bilal", "about_developer": "developer",
+    "joke": "laugh", "menu": "bot", "complaint": "unclear", "hello_again": "laugh", "about_creator": "creator", "about_bilal": "bilal", "about_developer": "developer",
 }
 
 
@@ -195,6 +195,7 @@ class _Pending:
     turns: int | None
     digest: str
     ts: float
+    expect: str | None = None       # check_in | check_out, from what ConnectsPlus shows (None: portal decides)
 
 
 class AttendanceHandler:
@@ -363,6 +364,15 @@ class AttendanceHandler:
         head = intents.normalise(text).split()[:1]
         if head and head[0] in ("remind", "reminder", "reminders"):
             return self._remind(msg, employee)
+        if intents.wants_menu(text):           # "menu", "1 2 3 wala": always the numbered menu
+            self.state.clear_convo(phone)
+            self._say(msg, f"📋 Sure {first}! Here's what I can do for you:\n\n" + intents.MENU)
+            return "menu"
+        if intents.complaint(text):            # "bekar ho", "useless": sorry, and the menu
+            self.state.clear_convo(phone)
+            self._say(msg, f"🙏 Sorry {first}, I'm still learning and I'll try to do better! Please pick a "
+                           "*number* below, I'll take it from there:\n\n" + intents.MENU)
+            return "complaint"
         who = intents.about(text)              # "who made you?", "Bilal kaun hai?", "developer kaun hai?"
         if who:
             self._say(msg, self._about(who, first))
@@ -417,9 +427,8 @@ class AttendanceHandler:
         if intent is None:
             if topic == "clarify":   # already asked once: do not loop
                 self.state.clear_convo(phone)
-                self._say(msg, f"🙏 Sorry {first}, I still couldn't understand. You can reply with a *number* from the "
-                               f"menu (for example *1* to mark attendance), or just send your {self._what(employee)} "
-                               "to check in. For anything else, please contact HR.")
+                self._say(msg, f"🙏 Sorry {first}, I still couldn't understand. Please reply with a *number* from the "
+                               f"menu, or just send your {self._what(employee)} to check in:\n\n" + intents.MENU)
                 return "unclear"
             self.state.set_convo(phone, "clarify")
             self._say(msg, f"🤔 Sorry {first}, I didn't quite get that. I'm *{self.bot_name()}*, the AI assistant for "
@@ -506,13 +515,12 @@ class AttendanceHandler:
         return "prompted"
 
     def _checkout_help(self, msg, phone: str, first: str, rules: dict) -> str:
-        """ "I want checkout": what ConnectsPlus shows now, then how to check out."""
-        state = self._attendance_state(phone)
+        """ "I want checkout": what ConnectsPlus shows now, then how to check out (only when the duty is over)."""
+        state = self._out_state(phone)
         app = self._app()
-        if state == "present":
-            self._say(msg, f"✅ {first}, *{app}* already shows your attendance as done for today. Nothing more to do.")
-            return "already_checked_out"
-        if state == "not_marked":
+        if state == "duty_on":
+            return self._duty_on(msg, first)
+        if state == "check_in":
             self._say(msg, f"🤔 {first}, *{app}* does not show a *check-in* for you today, so there is nothing to "
                            "check out yet. Please check in first.\n\nProblem with the app or phone? Then check in "
                            "here instead:\n\n" + self._how(phone, rules))
@@ -1075,6 +1083,9 @@ class AttendanceHandler:
             self._say(msg, f"🚫 Forwarded {what}s are not accepted. Please record a new one.")
             return "forwarded"
 
+        expect, stop = self._photo_plan(msg, phone, (employee.name or "there").split()[0])
+        if stop:                       # ConnectsPlus: attendance already complete today
+            return stop
         turns = None
         need_video = self.rules_for(employee).get("proof") == "video"
         if msg.is_video:
@@ -1116,7 +1127,7 @@ class AttendanceHandler:
             log.warning("replayed %s from %s", what, tag)
             self._say(msg, f"🚫 This {what} was already used. Please record a new one.")
             return "replay"
-        return self._submit(msg, phone, employee, _Pending(data, kind, turns, digest, self._now()))
+        return self._submit(msg, phone, employee, _Pending(data, kind, turns, digest, self._now(), expect))
 
     def _self_register(self, msg: IncomingImage, phone: str) -> str | None:
         """A number saved on the bot phone (Saved contacts) but not registered yet: its selfie registers the face,
@@ -1596,7 +1607,7 @@ class AttendanceHandler:
                     log.warning("verification %s for employee %s (%s)", outcome, employee.person_id, tag)
                     self._say(msg, _VERIFY_REPLIES[outcome] + retry())
                     return outcome
-                marked = self.api.mark(path, item.kind, source=f"WA +{phone}", **fields)
+                marked = self.api.mark(path, item.kind, source=f"WA +{phone}", **fields, expect=item.expect)
             except ApiAuthError:
                 log.error("API key rejected by backend; check DEVICE_API_KEY")
                 self._say(msg, "⚠️ Attendance service is misconfigured. Please contact HR/IT.")
@@ -1636,6 +1647,35 @@ class AttendanceHandler:
         self.state.clear_challenge(phone)
         return self._confirm(msg, entry, marked, employee.person_id)
 
+    def _out_state(self, phone: str) -> str | None:
+        """For checking out, from ConnectsPlus: check_in (not checked in yet) | check_out (in "pendingCheckout":
+        their duty time is over, they may check out) | duty_on (checked in, duty not over yet; or already checked
+        out) | None (ConnectsPlus not reachable)."""
+        lists = self._api_missing()
+        if lists is None:
+            return None
+        tail = _tail(phone)
+        if tail in lists["out"]:
+            return "check_out"
+        here = self._here_today.get(tail) == date.today().isoformat()   # checked in with a photo minutes ago
+        return "check_in" if tail in lists["in"] and not here else "duty_on"
+
+    def _duty_on(self, msg, first: str) -> str:
+        self._say(msg, f"⏳ {first}, your *duty time is not over* yet, so I can't check you out now.\n\n"
+                       f"Please *check out* when your job time is complete (send your selfie here, or use "
+                       f"*{self._app()}*). If you have already checked out today, there is nothing more to do. 💼")
+        self._sticker(msg, "dutyon")
+        return "duty_not_over"
+
+    def _photo_plan(self, msg, phone: str, first: str) -> tuple[str | None, str | None]:
+        """Ask ConnectsPlus before a photo is checked: (expect, stop). expect: check_in | check_out (only for people
+        in "pendingCheckout") | None (ConnectsPlus not reachable: the portal decides). stop: a status when the
+        photo is not used (checked in, duty not over yet)."""
+        state = self._out_state(phone)
+        if state == "duty_on":
+            return None, self._duty_on(msg, first)
+        return state, None
+
     def _confirm(self, msg, entry: dict, marked: dict, person_id: int) -> str:
         when = entry["check_in"][11:16]          # "2026-12-15T01:40:00" -> "01:40"
         action = entry.get("action") or ("check_in" if entry.get("newly_marked") else "already")
@@ -1652,8 +1692,9 @@ class AttendanceHandler:
             out = entry["check_out"]
             mins = _minutes_between(entry["check_in"], out)
             log.info("check-out for employee %s", person_id)
-            self._say(msg, f"👋 {entry['name']}, checked out at {out[11:16]}. "
-                           f"Time at work: {mins // 60} h {mins % 60:02d} min.")
+            worked = f" Time at work: {mins // 60} h {mins % 60:02d} min." if mins >= 1 else ""
+            self._say(msg, f"👋 {entry['name']}, *checked out* at {out[11:16]}.{worked} Good work today, see you "
+                           "tomorrow!")
             return "checked_out"
         self._say(msg, f"ℹ️ {entry['name']}, you were already marked present today at {when}. "
                        "Send again at the end of your shift to check out.")

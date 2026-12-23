@@ -104,7 +104,7 @@ def test_check_out_reply_shows_time_at_work(live, be):
     live.state.set_challenge(PHONE, 3)
     be.action = "check_out"
     assert live.handle(video(live)) == "checked_out"
-    assert "checked out at 17:05" in live.replies[-1] and "8 h 35 min" in live.replies[-1]
+    assert "*checked out* at 17:05" in live.replies[-1] and "8 h 35 min" in live.replies[-1]
 
 
 def test_replies_are_throttled(cfg, be):

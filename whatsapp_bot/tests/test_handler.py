@@ -53,6 +53,7 @@ def test_duplicate_message_id(handler, backend):
 
 
 def test_replayed_image_rejected(handler, backend):
+    handler.connects = None                      # ConnectsPlus not reachable: the portal decides in or out
     assert handler.handle(make_msg(handler)) == "marked"
     assert handler.handle(make_msg(handler)) == "replay"
     assert backend.calls.count("/api/attendance/verify") == 1
@@ -86,6 +87,7 @@ def test_stale_and_forwarded(handler, backend):
 
 
 def test_rate_limit(handler, backend):
+    handler.connects = None                      # ConnectsPlus not reachable: the portal decides in or out
     results = [handler.handle(make_msg(handler, data=JPEG + bytes([i]))) for i in range(5)]
     assert results[:3] == ["marked"] * 3 and results[3:] == ["rate_limited"] * 2
 
@@ -202,6 +204,7 @@ def test_other_registered_employee_in_photo_rejected(handler, backend):
 
 
 def test_rate_limited_attempts_do_not_extend_the_block(handler, backend):
+    handler.connects = None                      # ConnectsPlus not reachable: the portal decides in or out
     for i in range(3):
         assert handler.handle(make_msg(handler, data=JPEG + bytes([i, 1]))) == "marked"
     for i in range(10):  # hammering while blocked
@@ -242,7 +245,9 @@ def test_mark_attendance_checks_connectsplus_first(handler):
 
 
 def test_saved_number_registers_with_a_selfie_and_is_checked_in(handler, backend, cfg):
+    from tests.conftest import ApiLists
     backend.register_file = cfg.employees_file
+    handler.connects = ApiLists(not_marked=("971500000009",))   # on ConnectsPlus, not checked in yet
     # a video or a forwarded photo: asked for a new selfie, nothing registered
     assert handler.handle(make_msg(handler, phone="971500000009", is_forwarded=True)) == "register_selfie_needed"
     assert "selfie" in handler.replies[-1] and not getattr(backend, "registered", 0)
@@ -311,8 +316,7 @@ def test_a_sticker_with_every_reply_never_the_same_twice_in_a_row(handler, backe
         handler.handle_text(msg(text))
         assert len(sent) == before + 1, text                    # every time, not once
         assert group[sent[-1]] == want, text
-    hellos = [s for s in sent if group[s] == "hello"]
-    assert all(a != b for a, b in zip(hellos, hellos[1:]))      # never the same one twice in a row
+    assert all(a != b for a, b in zip(sent, sent[1:]))          # never the same one twice in a row
     backend.settings = {**backend.settings, "stickers": False}   # HR can switch them off
     handler._settings = None
     handler.handle_text(msg("thanks"))
@@ -339,7 +343,7 @@ def test_typos_and_check_out_requests(handler):
     handler.connects = Lists([me], [])                    # never checked in
     assert handler.handle_text(text_msg(handler, "chekout pls")) == "checkout_not_checked_in"
     handler.connects = Lists([], [])                      # done for the day
-    assert handler.handle_text(text_msg(handler, "going home now")) == "already_checked_out"
+    assert handler.handle_text(text_msg(handler, "going home now")) == "duty_not_over"   # not in pendingCheckout
 
 
 def test_who_made_you_bilal_and_developers(handler):
@@ -362,3 +366,37 @@ def test_jokes_and_hello_again_and_again(handler):
     assert [say("hello"), say("hello"), say("hello")] == ["greeted", "greeted", "hello_again"]
     assert "itne hello" in handler.replies[-1]
     assert len(sent) == 6
+
+
+def test_photo_checks_out_only_when_connectsplus_lists_pending_checkout(handler, backend, cfg):
+    object.__setattr__(cfg, "max_images_per_hour", 10)
+    class Lists:
+        def __init__(self, not_marked, pending):
+            self.l = (not_marked, pending)
+
+        def lists(self):
+            return self.l
+    me = {"resourceID": 251, "name": "Muhammad Awais Saeed", "whatsAppNumber": "+923001234567"}
+    handler.connects = Lists([me], [])                    # not checked in: the photo checks in
+    handler.handle(make_msg(handler, data=JPEG + b"1"))
+    assert b'name="expect"\r\n\r\ncheck_in' in backend.mark_fields[-1]
+    handler.connects = Lists([me], [])                    # ConnectsPlus not updated yet, photo minutes later
+    sent = []
+    assert handler.handle(make_msg(handler, data=JPEG + b"2", send_sticker=sent.append)) == "duty_not_over"
+    assert "duty time is not over" in handler.replies[-1] and len(sent) == 1 and len(backend.mark_fields) == 1
+    handler.connects = Lists([], [])                      # checked in, duty not over (not in pendingCheckout)
+    assert handler.handle(make_msg(handler, data=JPEG + b"3")) == "duty_not_over"
+    assert len(backend.mark_fields) == 1                  # nothing checked
+    handler.connects = Lists([], [me])                    # duty over: the photo checks out
+    assert handler.handle(make_msg(handler, data=JPEG + b"4")) == "marked"
+    assert b'name="expect"\r\n\r\ncheck_out' in backend.mark_fields[-1]
+
+
+def test_menu_always_shows_the_menu_and_complaints_get_it_too(handler):
+    say = lambda t: handler.handle_text(text_msg(handler, t))  # noqa: E731
+    for _ in range(4):                                          # never a joke, however often
+        assert say("menu") == "menu" and "1️⃣" in handler.replies[-1] and "7️⃣" in handler.replies[-1]
+    assert say("i want menu like 1 2 3 wala") == "menu"
+    assert say("both bekar ho bhai tum") == "complaint" and "1️⃣" in handler.replies[-1]
+    assert say("xqzv blorp") == "clarify" and say("qqq zzz") == "unclear"
+    assert "1️⃣" in handler.replies[-1]                         # the second "didn't understand" has the menu too

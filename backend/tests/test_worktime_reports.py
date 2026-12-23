@@ -112,3 +112,24 @@ def test_settings_api_and_removed_endpoints(db):
     for path in ("/api/sites", "/api/shifts", "/api/holidays", "/api/leaves"):
         assert c.get(path).status_code == 404
     assert c.post("/api/people/assign", json={"person_ids": [1], "set_site": True}).status_code == 404
+
+
+def test_record_scan_follows_what_connectsplus_shows(db):
+    from datetime import datetime
+    from app.db import Person
+    from app.worktime import record_scan
+    p = Person(name="Awais")
+    db.add(p)
+    db.commit()
+    t0 = datetime(2026, 12, 23, 14, 18)
+    rec, act = record_scan(db, p.id, "wa", when=t0, want="check_in")
+    assert act == "check_in"
+    assert record_scan(db, p.id, "wa", when=t0.replace(minute=19), want="check_out")[1] == "already"   # same selfie again
+    rec, act = record_scan(db, p.id, "wa", when=t0.replace(minute=30), want="check_out")       # 12 min later: out
+    assert act == "check_out" and rec.check_out == t0.replace(minute=30)
+    q = Person(name="App only")                       # checked in on the app only: a record is made at check-out
+    db.add(q)
+    db.commit()
+    rec, act = record_scan(db, q.id, "wa", when=t0, want="check_out")
+    assert act == "check_out" and rec.check_out == t0
+    assert record_scan(db, q.id, "wa", when=t0.replace(hour=18), want="check_in")[1] == "already"
