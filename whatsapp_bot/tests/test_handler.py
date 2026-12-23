@@ -271,3 +271,27 @@ def test_menu_1_after_a_photo_check_in_says_already_present(handler):
     assert handler.handle(make_msg(handler)) == "marked"
     assert handler.handle_text(text_msg(handler, "1")) == "already_checked_in"
     assert "already *checked in*" in handler.replies[-1]
+
+
+def test_confirm_my_attendance_checks_connectsplus(handler):
+    class Lists:
+        def __init__(self, not_marked, pending):
+            self.l = (not_marked, pending)
+
+        def lists(self):
+            return self.l
+    me = {"name": "Ali", "whatsAppNumber": "923001234567"}
+    handler.connects = Lists([], [])
+    assert handler.handle_text(text_msg(handler, "i checked in can you confirm to me")) == "confirmed_present"
+    assert handler.replies[-1].startswith("✅ Yes")
+    handler.connects = Lists([], [me])
+    assert handler.handle_text(text_msg(handler, "am I present?")) == "confirmed_checked_in"
+    handler.connects = Lists([me], [])
+    assert handler.handle_text(text_msg(handler, "meri attendance lagi ya nahi")) == "confirmed_not_marked"
+    assert "does *not* show" in handler.replies[-1]
+
+    class Down:
+        def lists(self):
+            raise OSError("down")
+    handler.connects = Down()
+    assert handler.handle_text(text_msg(handler, "is my attendance marked")) == "confirm_unavailable"

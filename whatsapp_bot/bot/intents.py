@@ -19,6 +19,7 @@ GUIDE = "guide"                                      # picture guide: checking i
 CHAT = "chat"                                        # small talk: who are you, compliments, love, bye
 HR_GUIDE = "hr_guide"                                # picture guide: HR requests on the app
 APP_CHECKED_IN = "app_checked_in"                    # "I checked in on the app (ConnectsPlus)"
+CONFIRM = "confirm"                                  # "am I present? can you confirm my check-in?"
 NEGATIONS = {"not", "can't", "cant", "cannot", "unable", "nahi", "nhi", "didn't", "didnt", "couldn't", "couldnt",
              "won't", "wont", "isn't", "doesn't", "problem", "issue"}
 
@@ -75,6 +76,17 @@ PHRASES = {
                      "app par laga", "app pe laga", "app pr laga", "attendance laga di", "haziri laga di",
                      "hazri laga di", "laga di hai", "laga li hai", "check in kar liya", "check in kar li",
                      "checkin kar li", "checked in already", "did it on the app", "did check in"],
+    CONFIRM: ["can you confirm", "could you confirm", "please confirm", "pls confirm", "plz confirm", "confirm me",
+              "confirm to me", "confirm my", "confirm it", "confirm if", "confirm that", "confirm kar", "confirm karo",
+              "confirm krdo", "confirm kardo", "confirm kr", "am i present", "am i marked", "am i checked in",
+              "am i check in", "is my attendance", "is attendance marked", "my attendance marked", "attendance marked or",
+              "did my attendance", "has my attendance", "was my attendance", "did i check in", "did i checked in",
+              "have i checked in", "was i marked", "is it marked", "is it done", "is my check in", "is my checkin",
+              "check my attendance", "check my status", "my attendance status", "attendance status", "my status",
+              "show present", "showing present", "show me present", "am i absent", "is it showing",
+              "attendance lagi", "attendance lag gayi", "attendance lag gai", "haziri lagi", "hazri lagi",
+              "haziri lag gayi", "hazri lag gayi", "mark hui", "mark ho gayi", "mark hogayi", "lagi ya nahi",
+              "lagi hai ya", "hui ya nahi", "verify my", "can you check", "could you check"],
     CHAT: ["i love you", "love you", "luv you", "love u", "miss you", "miss u", "i like you", "marry me",
            "you are good", "you are very good", "you are great", "you are nice", "you are the best", "you are amazing",
            "you are smart", "good bot", "nice bot", "good job", "well done", "great job", "nice work",
@@ -109,6 +121,7 @@ WORDS = {
     ATTENDANCE: {"attendance": 2, "present": 1, "haziri": 2, "hazri": 2, "mark": 1, "selfie": 1, "photo": 1,
                  "video": 1, "in": 0, "out": 0},
     APP_CHECKED_IN: {"connectsplus": 2},
+    CONFIRM: {"confirm": 2, "confirmation": 2, "verify": 2},
     CHAT: {"bye": 3, "byebye": 3, "gn": 2, "❤": 3, "❤️": 3, "😘": 3, "😍": 3, "lol": 2, "haha": 2, "hahaha": 2},
     THANKS: {"thankyou": 3, "thanku": 3, "thanx": 3, "thnx": 3, "thnks": 3, "thanks": 3, "tnx": 3, "ty": 2,
              "shukran": 3, "jazakallah": 3, "jazakallahkhair": 3, "meharbani": 3, "mehrbani": 3, "thank": 2, "shukriya": 3, "shukria": 3, "thx": 3, "ok": 1, "okay": 1, "done": 1},
@@ -193,6 +206,11 @@ def classify(text: str) -> str | None:
     real.pop(HOW_ARE_YOU, None)
     pool = real or s
     best = sorted(pool.items(), key=lambda kv: -kv[1])
+    # "I checked in, can you confirm?", "am I present?": look it up and answer yes / no
+    if pool.get(CONFIRM, 0) >= 3 and best[0][0] in (CONFIRM, ATTENDANCE, APP_CHECKED_IN) \
+            or pool.get(CONFIRM, 0) >= 2 and best[0][0] in (CONFIRM, ATTENDANCE, APP_CHECKED_IN) \
+            and not (pool.get(APP_PROBLEM, 0) > pool.get(CONFIRM, 0)):
+        return CONFIRM
     if pool.get(HR_GUIDE, 0) >= 3 and best[0][0] in (TUTORIAL, ATTENDANCE, GUIDE, HR_GUIDE, APP_PROBLEM):
         return HR_GUIDE             # "how do I resign", "missed allowance problem": the HR request guide
     if pool.get(GUIDE, 0) >= 3 and best[0][0] in (TUTORIAL, ATTENDANCE, GUIDE):

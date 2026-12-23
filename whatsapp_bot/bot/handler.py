@@ -407,6 +407,8 @@ class AttendanceHandler:
             self.state.set_convo(phone, "problem")
             self._say(msg, self._ask_problem(first))
             return "problem_asked"
+        if intent == intents.CONFIRM:
+            return self._confirm_attendance(msg, phone, first)
         if intent == intents.APP_CHECKED_IN:
             return self._app_checked_in(msg, employee)
         if intent == intents.FORGOT_LOGIN:
@@ -444,12 +446,9 @@ class AttendanceHandler:
             if not self._send_logo(msg, text):
                 self._say(msg, text)
             return "greeted"
-        lists = self._api_missing()            # attendance: what ConnectsPlus shows for them right now
-        here = self._here_today.get(_tail(phone)) == date.today().isoformat()   # checked in with a photo today
-        if here and (lists is None or _tail(phone) in lists["in"]):
-            lists = {"in": set(), "out": {_tail(phone)}}
-        if lists is not None and _tail(phone) not in lists["in"]:
-            if _tail(phone) in lists["out"]:
+        state = self._attendance_state(phone)   # attendance: what ConnectsPlus shows for them right now
+        if state in ("present", "checked_in"):
+            if state == "checked_in":
                 self._say(msg, f"✅ {first}, you are already *checked in* on *{self._app()}* today. "
                                "Please remember to *check out* before you leave.")
                 return "already_checked_in"
@@ -459,6 +458,38 @@ class AttendanceHandler:
         self._say(msg, f"📲 Please check in on the *{self._app()}* app first.\n\n"   # attendance
                        "Problem with the app or phone? Then check in here instead:\n\n" + self._how(phone, rules))
         return "prompted"
+
+    def _attendance_state(self, phone: str) -> str | None:
+        """Today, from ConnectsPlus: not_marked | checked_in (not out yet) | present, or None when it cannot be
+        reached. A photo check-in here today counts even before ConnectsPlus shows it."""
+        lists = self._api_missing()
+        here = self._here_today.get(_tail(phone)) == date.today().isoformat()
+        if here and (lists is None or _tail(phone) in lists["in"]):
+            return "checked_in"
+        if lists is None:
+            return None
+        if _tail(phone) in lists["in"]:
+            return "not_marked"
+        return "checked_in" if _tail(phone) in lists["out"] else "present"
+
+    def _confirm_attendance(self, msg, phone: str, first: str) -> str:
+        """ "I checked in, can you confirm?" / "am I present?": a real look-up, then yes or no."""
+        state = self._attendance_state(phone)
+        app = self._app()
+        if state == "present":
+            self._say(msg, f"✅ Yes {first}, I checked *{app}*: you are marked *present* today. Nothing more to do.")
+            return "confirmed_present"
+        if state == "checked_in":
+            self._say(msg, f"✅ Yes {first}, I checked *{app}*: you are *checked in* today. "
+                           "Please remember to *check out* before you leave.")
+            return "confirmed_checked_in"
+        if state == "not_marked":
+            self._say(msg, f"❌ Sorry {first}, I checked *{app}*: it does *not* show a check-in for you today yet.\n\n"
+                           f"Please open {app} and check in again (wait until it confirms). Problem with the app? "
+                           "Send me a *selfie* here and I will check you in.")
+            return "confirmed_not_marked"
+        self._say(msg, f"⚠️ Sorry {first}, I cannot reach *{app}* right now to check. Please try again in a few minutes.")
+        return "confirm_unavailable"
 
     _GENERIC = {"i", "i'm", "im", "am", "have", "has", "a", "an", "the", "my", "me", "is", "there", "with", "in", "on",
                 "of", "problem", "problems", "issue", "issues", "attendance", "app", "application", "phone", "mobile",
