@@ -239,3 +239,35 @@ def test_mark_attendance_checks_connectsplus_first(handler):
     assert handler.handle_text(text_msg(handler, "1")) == "already_checked_in"
     handler.connects = Lists([me], [])                    # not marked: the check-in steps
     assert handler.handle_text(text_msg(handler, "1")) == "prompted"
+
+
+def test_saved_number_registers_with_a_selfie_and_is_checked_in(handler, backend, cfg):
+    backend.register_file = cfg.employees_file
+    # a video or a forwarded photo: asked for a new selfie, nothing registered
+    assert handler.handle(make_msg(handler, phone="971500000009", is_forwarded=True)) == "register_selfie_needed"
+    assert "selfie" in handler.replies[-1] and not getattr(backend, "registered", 0)
+    # no face in the selfie
+    backend.register_face = False
+    assert handler.handle(make_msg(handler, phone="971500000009", data=JPEG + b"a")) == "register_no_face"
+    # a good selfie: registered, then the same photo marks attendance
+    backend.register_face = True
+    status = handler.handle(make_msg(handler, phone="971500000009", data=JPEG + b"b"))
+    assert backend.registered == 1
+    assert any("registered" in r for r in handler.replies)
+    assert handler.employees.lookup("971500000009").person_id == 42
+    assert status not in ("unauthorized", "registered") and "/api/attendance/verify" in backend.calls
+
+
+def test_number_not_saved_on_the_bot_phone_cannot_register(handler, backend):
+    assert handler.handle(make_msg(handler, phone="15550001111")) == "unauthorized"
+    assert not getattr(backend, "registered", 0)
+
+
+def test_menu_1_after_a_photo_check_in_says_already_present(handler):
+    class StillNotMarked:                                 # ConnectsPlus has not caught up yet
+        def lists(self):
+            return ([{"name": "Ali", "whatsAppNumber": "923001234567"}], [])
+    handler.connects = StillNotMarked()
+    assert handler.handle(make_msg(handler)) == "marked"
+    assert handler.handle_text(text_msg(handler, "1")) == "already_checked_in"
+    assert "already *checked in*" in handler.replies[-1]

@@ -284,3 +284,20 @@ def save_employees(items: list[PhoneItem], db: Session = Depends(get_db), _=Depe
     os.replace(tmp, EMPLOYEES)  # the running bot reloads the file when it changes
     db.commit()
     return {"saved": len(rows)}
+
+
+def add_employee(phone: str, person_id: int, name: str) -> None:
+    """Authorize one more WhatsApp number (self-registration from the bot). Keeps the other rows."""
+    rows = []
+    if EMPLOYEES.exists():
+        with open(EMPLOYEES, newline="", encoding="utf-8-sig") as f:
+            rows = [(r["phone"], r["person_id"], r.get("name") or "") for r in csv.DictReader(f)
+                    if r.get("phone") and _digits(r["phone"]) != phone and str(r.get("person_id")) != str(person_id)]
+    rows.append((phone, person_id, name))
+    EMPLOYEES.parent.mkdir(parents=True, exist_ok=True)
+    tmp = EMPLOYEES.with_suffix(".tmp")
+    with open(tmp, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["phone", "person_id", "name"])
+        w.writerows(rows)
+    os.replace(tmp, EMPLOYEES)  # the running bot reloads the file when it changes

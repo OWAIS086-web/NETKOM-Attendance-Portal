@@ -167,6 +167,28 @@ class AttendanceApi:
         if r.status_code >= 400:
             log.warning("chat photo/video not kept: HTTP %s", r.status_code)   # e.g. not a photo: drop it
 
+    def self_register(self, phone: str, data: bytes | None = None, content_type: str = "image/jpeg") -> dict:
+        """A number saved on the bot phone registers its face (POST /api/bot/self-register).
+        Without data: only asks whether it may. ImageRejected 403 = not saved, 409 = already registered,
+        422 = no face / several faces."""
+        files = {"file": ("selfie", data, content_type)} if data else None
+        fields = {"phone": phone} if data else {"phone": phone, "check": "true"}
+        try:
+            r = self._client.post("/api/bot/self-register", files=files, data=fields)
+        except httpx.TransportError as exc:
+            raise ApiError(f"backend request failed: {exc}") from exc
+        if r.status_code == 401:
+            raise ApiAuthError("API key rejected by backend")
+        if 400 <= r.status_code < 500:
+            try:
+                detail = str(r.json().get("detail", ""))
+            except ValueError:
+                detail = r.text[:200]
+            raise ImageRejected(r.status_code, detail)
+        if r.status_code != 200:
+            raise ApiError(f"backend HTTP {r.status_code}")
+        return r.json()
+
     def request_help(self, person_id: int, kind: str = "login", note: str | None = None) -> dict:
         return self._json("POST", "/api/bot/help", {"person_id": int(person_id), "kind": kind, "note": note})
 

@@ -59,6 +59,11 @@ class EmployeeDirectory:
         except (OSError, EmployeeFileError):
             pass  # keep the last good list
 
+    def reload(self) -> None:
+        """Read the file again now (after a self-registration), even within the same second."""
+        self._mtime = -1.0
+        self.reload_if_changed()
+
     def lookup(self, phone: str) -> Employee | None:
         """By the full number, else by its last 9 digits (a number saved as 0300..., 300... or +92 300...
         is the same phone) when exactly one employee has them."""

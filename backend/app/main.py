@@ -189,6 +189,65 @@ async def register(name: str = Form(...), employee_code: str = Form(""), person_
             "face": [float(v) for v in found[0][:4]], "landmarks": [float(v) for v in found[0][4:14]]}
 
 
+
+def _self_register_name(db: Session, phone: str, contact: dict) -> tuple[str, str | None]:
+    """(name, ConnectsPlus resourceID): the ConnectsPlus name when the number is on today's lists, else the name
+    saved on the bot phone (without the trailing "Netkom"), else the number."""
+    data = connects.fetch() if connects.enabled() else None
+    key = connects.phone_key(phone)
+    for rows in ((data or {}).get("rows") or {}).values():
+        for r in rows:
+            if key and connects.phone_key(r.get("phone")) == key and r.get("name"):
+                rid = r.get("resource_id")
+                return r["name"][:100], (str(rid) if rid is not None else None)
+    import re as _re
+    name = _re.sub(r"\s*netkom\s*$", "", contact.get("name") or "", flags=_re.I).strip()
+    return (name or "+" + phone)[:100], None
+
+
+@app.post("/api/bot/self-register")
+async def self_register(phone: str = Form(...), file: UploadFile | None = File(None), check: bool = Form(False),
+                        db: Session = Depends(get_db), _=Depends(hr_or_device)):
+    """A WhatsApp number saved on the bot phone (Saved contacts) sends a selfie: make a person with that face and
+    authorize the number, so the next photos mark attendance. 403 = number not saved on the bot phone,
+    409 = already registered, 422 = no face / more than one face. check=true: only say whether it may register."""
+    digits = "".join(ch for ch in phone if ch.isdigit())
+    key = connects.phone_key(digits)
+    contact = next((dict(v, phone=p) for p, v in chats.wa_contacts(db).items()
+                    if key and connects.phone_key(p) == key and v.get("saved")), None)
+    if contact is None:
+        raise HTTPException(403, "This number is not saved on the bot phone")
+    if any(connects.phone_key(p) == key for p in whatsapp_ctl._read_map().values()):
+        raise HTTPException(409, "This number is already registered")
+    if check or file is None:                 # only asking whether this number may register
+        return {"allowed": True}
+    img = await read_image(file)
+    found = await run_in_threadpool(faces.detect, img)
+    if not found:
+        raise HTTPException(422, "No face found in the image")
+    if len(found) > 1:
+        raise HTTPException(422, "Multiple faces found; upload a photo with one person")
+    vec = await run_in_threadpool(faces.embed, img, found[0])
+    name, resource_id = _self_register_name(db, contact["phone"], contact)
+    taken = set(whatsapp_ctl._read_map())
+    person = next((p for p in db.query(Person).filter(func.lower(Person.name) == name.lower())
+                   if p.id not in taken), None)
+    if person is None:
+        person = Person(name=name, employee_code=resource_id)   # employee code = ConnectsPlus resourceID
+        db.add(person)
+        db.flush()
+    db.add(Embedding(person_id=person.id, vec=vec.tobytes()))
+    thumb = face_thumbnail(img, found[0])
+    if thumb is not None:
+        if person.photo:
+            person.photo.jpeg = thumb
+        else:
+            db.add(PersonPhoto(person_id=person.id, jpeg=thumb))
+    db.commit()
+    whatsapp_ctl.add_employee(contact["phone"], person.id, person.name)
+    log.info("self-registered person %s from WhatsApp", person.id)
+    return {"person_id": person.id, "name": person.name}
+
 def face_thumbnail(img, face, size=192):
     x, y, w, h = [int(v) for v in face[:4]]
     m = int(max(w, h) * 0.35)

@@ -50,6 +50,8 @@ class FakeBackend:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path == "/api/bot/self-register":
+            return self._self_register(request)
         if path.startswith("/api/bot/"):
             body = json.loads(request.content) if request.content else None
             if path.startswith("/api/bot/app-status/"):
@@ -106,6 +108,23 @@ class FakeBackend:
             {"person_id": PID, "name": "Ali", "newly_marked": self.newly, "check_in": "2025-01-02T08:30:00"}]
         return httpx.Response(200, json={"faces": [], "attendance": entries,
                                          "people": [{"person_id": PID, "ppe": {"helmet": False, "blue_shirt": True}}]})
+
+
+    # Self-registration: register_file = the bot's employees CSV (None: the number is not saved on the bot phone)
+    register_file = None
+    register_face = True
+
+    def _self_register(self, request: httpx.Request) -> httpx.Response:
+        if self.register_file is None:
+            return httpx.Response(403, json={"detail": "This number is not saved on the bot phone"})
+        if b"check=true" in request.content or b'name="check"' in request.content:
+            return httpx.Response(200, json={"allowed": True})
+        if not self.register_face:
+            return httpx.Response(422, json={"detail": "No face found in the image"})
+        self.registered = getattr(self, "registered", 0) + 1
+        with open(self.register_file, "a", encoding="utf-8") as f:
+            f.write("971500000009,42,Omar Khan\n")
+        return httpx.Response(200, json={"person_id": 42, "name": "Omar Khan"})
 
 
 @pytest.fixture

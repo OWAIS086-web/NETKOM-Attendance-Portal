@@ -192,6 +192,7 @@ class AttendanceHandler:
         self._lookup = None                       # lookup(phones) -> {phone: on WhatsApp?}, from the adapter
         self._on_wa: dict[str, tuple[str, bool]] = {}   # phone -> (day, on WhatsApp?), looked up once a day
         self._senders_day = ""
+        self._here_today: dict[str, str] = {}    # last 9 digits -> day they checked in with a photo here
         self._contacts_next = 0.0                 # the bot phone's contacts are read again after this time                    # day the numbers that wrote to the bot were read from the portal
 
     def bot_settings(self) -> dict:
@@ -444,6 +445,9 @@ class AttendanceHandler:
                 self._say(msg, text)
             return "greeted"
         lists = self._api_missing()            # attendance: what ConnectsPlus shows for them right now
+        here = self._here_today.get(_tail(phone)) == date.today().isoformat()   # checked in with a photo today
+        if here and (lists is None or _tail(phone) in lists["in"]):
+            lists = {"in": set(), "out": {_tail(phone)}}
         if lists is not None and _tail(phone) not in lists["in"]:
             if _tail(phone) in lists["out"]:
                 self._say(msg, f"✅ {first}, you are already *checked in* on *{self._app()}* today. "
@@ -897,6 +901,10 @@ class AttendanceHandler:
         employee = self.employees.lookup(phone) if phone else None
         tag = mask_phone(phone) if phone else "unknown"
         what = "video" if msg.is_video else "photo"
+        if employee is None and phone:
+            done = self._self_register(msg, phone)
+            if done is not None:
+                return done
         if employee is None:
             log.warning("%s from unauthorized sender %s", what, tag)
             self._not_employee(msg, phone)
@@ -960,6 +968,56 @@ class AttendanceHandler:
             self._say(msg, f"🚫 This {what} was already used. Please record a new one.")
             return "replay"
         return self._submit(msg, phone, employee, _Pending(data, kind, turns, digest, self._now()))
+
+    def _self_register(self, msg: IncomingImage, phone: str) -> str | None:
+        """A number saved on the bot phone (Saved contacts) but not registered yet: its selfie registers the face,
+        then the same photo marks attendance. None = not allowed: answer as for any other number."""
+        tag = mask_phone(phone)
+        try:
+            self.api.self_register(phone)                  # may this number register?
+        except ImageRejected:
+            return None                                    # not saved on the bot phone, or registered already
+        except ApiError:
+            log.warning("self-registration check failed for %s", tag)
+            return None
+        self.state.touch(phone)
+        self._safe(msg.read)
+        selfie = ("📸 To register for attendance, please take a *new selfie photo* now with the WhatsApp camera "
+                  "(not a video, not forwarded):\n1️⃣ Only you in the photo\n2️⃣ Face the camera, good light")
+        limit = self.cfg.max_image_bytes
+        if msg.is_video or (msg.is_forwarded and self.cfg.reject_forwarded) or msg.declared_size > limit:
+            self._say(msg, selfie)
+            return "register_selfie_needed"
+        self._safe(msg.typing, True)
+        try:
+            data = msg.download()
+            kind = validate_image(data, limit)
+        except InvalidImage:
+            self._say(msg, selfie)
+            return "register_selfie_needed"
+        except Exception:
+            log.exception("download failed for %s", msg.msg_id)
+            self._say(msg, "⚠️ Could not download the photo. Please send it again.")
+            return "download_failed"
+        try:
+            out = self.api.self_register(phone, data, kind)
+        except ImageRejected as exc:
+            if exc.status == 422:
+                self._say(msg, "🙂 I could not see one clear face in that photo.\n\n" + selfie)
+                return "register_no_face"
+            return None
+        except ApiError:
+            log.warning("self-registration failed for %s", tag)
+            self._say(msg, "⚠️ I could not register you right now. Please try again in a few minutes.")
+            return "register_failed"
+        first = (out.get("name") or "").split(" ")[0] or "there"
+        log.info("%s registered from WhatsApp as person %s", tag, out.get("person_id"))
+        self._say(msg, f"✅ Welcome, {first}! You are now *registered* with this photo. "
+                       "From now on, send a selfie here to mark your attendance.")
+        self.employees.reload()
+        if self.employees.lookup(phone) is None:
+            return "registered"
+        return self._process(msg, phone)               # the same photo checks them in
 
     # ------------------------------------------------------------------ watched WhatsApp group
     def _group_photo(self, msg: IncomingImage) -> str:
@@ -1431,6 +1489,8 @@ class AttendanceHandler:
     def _confirm(self, msg, entry: dict, marked: dict, person_id: int) -> str:
         when = entry["check_in"][11:16]          # "2026-12-15T01:40:00" -> "01:40"
         action = entry.get("action") or ("check_in" if entry.get("newly_marked") else "already")
+        if msg.sender_phone:                       # menu 1 later today: "already present", even if
+            self._here_today[_tail(msg.sender_phone)] = date.today().isoformat()   # ConnectsPlus lags behind
         if action == "check_in":
             missing = self._missing_ppe(marked, person_id)
             note = f"\n🦺 PPE missing: {', '.join(missing)}." if missing else ""
