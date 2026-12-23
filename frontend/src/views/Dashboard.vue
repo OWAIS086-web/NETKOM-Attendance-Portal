@@ -10,9 +10,15 @@ onMounted(async () => {
   try { d.value = await api.get('/api/dashboard') } catch (e) { error.value = e.message }
 })
 
-const rate = computed(() => (d.value?.total_people ? Math.round((100 * d.value.present_today) / d.value.total_people) : 0))
+// Saved contacts (everyone who chatted with the bot), live from ConnectsPlus; face scans when it is unreachable
+const sc = computed(() => d.value?.saved_contacts || null)
+const staff = computed(() => (sc.value ? sc.value.total : d.value?.total_people || 0))
+const present = computed(() => (sc.value ? sc.value.present.length : d.value?.present_today || 0))
+const absent = computed(() => (sc.value ? sc.value.absent.length : d.value?.absent_today || 0))
+const days = computed(() => (sc.value ? d.value.saved_last_7_days : d.value?.last_7_days || []))
+const rate = computed(() => (staff.value ? Math.round((100 * present.value) / staff.value) : 0))
 const ppeRate = computed(() => (d.value?.present_today ? Math.round((100 * d.value.ppe_compliant_today) / d.value.present_today) : 0))
-const maxDay = computed(() => Math.max(1, ...(d.value?.last_7_days || []).map((x) => x.count)))
+const maxDay = computed(() => Math.max(1, ...days.value.map((x) => x.count || 0)))
 const greeting = (() => { const h = new Date().getHours(); return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening' })()
 const CIRC = 2 * Math.PI * 42
 const ppeOk = (p) => p && Object.values(p).every(Boolean)
@@ -34,10 +40,12 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
   <p v-if="error" class="err">{{ error }}</p>
   <template v-if="d">
     <section class="stats">
-      <div class="stat panel" style="--i: 0"><small>Registered staff</small><b>{{ d.total_people }}</b><span class="muted">face profiles</span></div>
-      <div class="stat panel" style="--i: 1"><small>Present today</small><b class="ok">{{ d.present_today }}</b><span class="muted">{{ rate }}% of staff</span></div>
-      <div class="stat panel" style="--i: 2"><small>Absent today</small><b class="err">{{ d.absent_today }}</b>
-        <span class="muted">not yet scanned</span></div>
+      <div class="stat panel" style="--i: 0"><small>{{ sc ? 'Saved contacts' : 'Registered staff' }}</small><b>{{ staff }}</b>
+        <span class="muted">{{ sc ? 'chatted with the bot' : 'face profiles' }}</span></div>
+      <div class="stat panel" style="--i: 1"><small>Present today</small><b class="ok">{{ present }}</b>
+        <span class="muted">{{ rate }}% {{ sc ? 'checked in on ConnectsPlus' : 'of staff' }}</span></div>
+      <div class="stat panel" style="--i: 2"><small>Absent today</small><b class="err">{{ absent }}</b>
+        <span class="muted">{{ sc ? 'not checked in on ConnectsPlus' : 'not yet scanned' }}</span></div>
       <div class="stat panel" style="--i: 3"><small>Full PPE today</small><b class="acc">{{ d.ppe_compliant_today }}</b><span class="muted">{{ ppeRate }}% of present</span></div>
     </section>
 
@@ -45,9 +53,9 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
       <div class="panel">
         <h3>Last 7 days</h3>
         <div class="bars">
-          <div v-for="(x, i) in d.last_7_days" :key="x.day" class="bar">
-            <span class="val">{{ x.count }}</span>
-            <i :style="{ height: (x.count / maxDay) * 100 + '%', animationDelay: i * 70 + 'ms' }" :class="{ today: x.day === d.today }" />
+          <div v-for="(x, i) in days" :key="x.day" class="bar">
+            <span class="val">{{ x.count ?? '–' }}</span>
+            <i :style="{ height: ((x.count || 0) / maxDay) * 100 + '%', animationDelay: i * 70 + 'ms' }" :class="{ today: x.day === d.today }" />
             <small>{{ WEEKDAY[new Date(x.day + 'T00:00:00').getDay()] }}</small>
           </div>
         </div>
@@ -66,8 +74,22 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
       </div>
     </section>
 
+    <section v-if="sc" class="panel">
+      <div class="row" style="justify-content: space-between"><h3>Saved contacts today <small class="muted">(live from ConnectsPlus)</small></h3>
+        <router-link to="/missing">Missing attendance →</router-link></div>
+      <div v-for="(r, i) in sc.absent" :key="'a' + r.phone" class="checkin" :style="{ animationDelay: i * 40 + 'ms' }">
+        <div class="dot bad" /><div class="who"><b>{{ r.name }}</b><span class="muted">+{{ r.phone }}</span></div>
+        <span class="badge bad">Not checked in</span>
+      </div>
+      <div v-for="r in sc.present" :key="'p' + r.phone" class="checkin">
+        <div class="dot good" /><div class="who"><b>{{ r.name }}</b><span class="muted">+{{ r.phone }}</span></div>
+        <span class="badge" :class="r.checked_out === false ? 'info' : 'ok'">{{ r.checked_out === false ? 'Present · not checked out' : 'Present' }}</span>
+      </div>
+      <p v-if="!sc.total" class="muted">No saved contacts yet. Press Sync on the Saved contacts page.</p>
+    </section>
+
     <section class="panel">
-      <div class="row" style="justify-content: space-between"><h3>Today's check-ins <small class="muted">({{ d.checked_out_today }} checked out)</small></h3><router-link to="/attendance">View all records →</router-link></div>
+      <div class="row" style="justify-content: space-between"><h3>Today's face check-ins <small class="muted">({{ d.checked_out_today }} checked out)</small></h3><router-link to="/attendance">View all records →</router-link></div>
       <p v-if="!d.recent.length" class="muted">No one has been marked present today yet.</p>
       <div v-for="(r, i) in d.recent" :key="r.person_id" class="checkin" :style="{ animationDelay: i * 60 + 'ms' }">
         <div class="dot" :class="!r.ppe || ppeOk(r.ppe) ? 'good' : 'bad'" />

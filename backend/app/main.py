@@ -219,7 +219,12 @@ def dashboard(db: Session = Depends(get_db), _=Depends(current_hr)):
     start = today - timedelta(days=6)
     counts = dict(db.query(Attendance.day, func.count(Attendance.id))
                   .filter(Attendance.day >= start).group_by(Attendance.day).all())
+    saved = missing.saved_contacts_today(db)
     return {
+        "saved_contacts": saved,
+        "saved_last_7_days": [{"day": (start + timedelta(days=i)).isoformat(),
+                               "count": (saved["daily"] if saved else {}).get((start + timedelta(days=i)).isoformat())}
+                              for i in range(7)],
         "today": today.isoformat(), "total_people": total, "present_today": len(todays),
         "absent_today": max(0, total - len(todays)),
         "checked_out_today": sum(1 for a, _ in todays if a.check_out), "ppe_compliant_today": compliant,

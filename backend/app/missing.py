@@ -40,3 +40,40 @@ def get_missing(refresh: bool = False, db: Session = Depends(get_db), _=Depends(
     return {"date": data.get("date"),
             "not_checked_in": [tag(r) for r in sorted(rows.get("not_marked", []), key=by_name)],
             "not_checked_out": [tag(r) for r in sorted(rows.get("pending_checkout", []), key=by_name)]}
+
+
+DAILY_KEY = "saved_contacts_daily"   # {"YYYY-MM-DD": present count}: ConnectsPlus only knows today
+
+
+def saved_contacts_today(db: Session) -> dict | None:
+    """Today's attendance of the Saved contacts (everyone who chatted with the bot), from ConnectsPlus.
+
+    In "notMarked" = absent. In "pendingCheckout" = present, not checked out yet. Not in either list = present
+    (checked in, or in and out). None when ConnectsPlus is off or cannot be reached."""
+    from datetime import date
+    from .db import AppSetting
+    data = connects.fetch() if connects.enabled() else None
+    if data is None:
+        return None
+    people = [c for c in chats.list_contacts(db) if c.get("chatted")]
+    present, absent = [], []
+    for c in people:
+        key = connects.phone_key(c["phone"])
+        row = {"name": c["name"] or c["phone"], "phone": c["phone"]}
+        if key and key in data["not_marked"]:
+            absent.append(row)
+        else:
+            present.append({**row, "checked_out": False if key in data["pending_checkout"] else None})
+    today = date.today().isoformat()
+    setting = db.get(AppSetting, DAILY_KEY)
+    daily = dict(setting.value) if setting and setting.value else {}
+    if daily.get(today) != len(present):
+        daily[today] = len(present)
+        daily = dict(sorted(daily.items())[-60:])
+        if setting is None:
+            db.add(AppSetting(key=DAILY_KEY, value=daily))
+        else:
+            setting.value = daily
+        db.commit()
+    return {"date": data.get("date") or today, "total": len(people), "present": present, "absent": absent,
+            "pending_checkout": sum(1 for p in present if p["checked_out"] is False), "daily": daily}
