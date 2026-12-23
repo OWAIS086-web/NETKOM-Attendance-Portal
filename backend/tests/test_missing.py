@@ -103,3 +103,27 @@ def test_guest_requests_on_the_requests_page(db):
     assert not [m for m in c.get("/api/bot/outbox").json()["messages"] if m.get("guest")]     # sent once
     assert c.delete(f"/api/bot/requests/guest/{g[0]['id']}").json() == {"ok": True}
     assert c.get("/api/bot/requests").json()["guest"] == []
+
+
+def test_saved_contacts_recorded_day_by_day(db, monkeypatch):
+    from datetime import date
+    from app import chats
+    c = client(db, chats.router)
+    c.post("/api/bot/contacts", json=[{"phone": "971509999999", "name": "Zara Netkom", "chatted": True},
+                                      {"phone": "923002222222", "name": "Sara Netkom", "chatted": True},
+                                      {"phone": "971501234567", "name": "Omar Netkom", "chatted": True},
+                                      {"phone": "971507777777", "name": "Only saved", "saved": True}])
+    monkeypatch.setattr(connects, "URL", "https://connects.test")
+    monkeypatch.setattr(connects, "_get", lambda path: LISTS)
+    connects.forget()
+    today = date.today().isoformat()
+    out = client(db, missing.router).get(f"/api/attendance/saved-contacts?start={today}&end={today}").json()
+    got = {p["name"]: (p["calendar"].get(today), p["present"], p["absent"]) for p in out["people"]}
+    assert got == {"Zara Netkom": ("absent", 0, 1), "Sara Netkom": ("not_out", 1, 0), "Omar Netkom": ("present", 1, 0)}
+    # Later Zara checks in: she becomes present; a present person stays present
+    monkeypatch.setattr(connects, "_get", lambda path: {**LISTS, "notMarked": [], "pendingCheckout": []})
+    connects.forget()
+    out = client(db, missing.router).get(f"/api/attendance/saved-contacts?start={today}&end={today}").json()
+    assert {p["name"]: p["calendar"][today] for p in out["people"]} == \
+        {"Zara Netkom": "present", "Sara Netkom": "present", "Omar Netkom": "present"}
+    connects.forget()

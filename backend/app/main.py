@@ -47,7 +47,9 @@ async def lifespan(_):
                         HR_USERNAME)
     whatsapp_ctl.autostart()
     alerts.start_monitor()
+    missing.start_recorder()
     yield
+    missing.stop_recorder()
     alerts.stop_monitor()
     whatsapp_ctl.shutdown()
 

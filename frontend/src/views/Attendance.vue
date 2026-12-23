@@ -50,9 +50,23 @@ const query = computed(() => {
   return `start=${ymd(s)}&end=${ymd(e)}${ids}`
 })
 
+// Saved contacts (everyone who chatted with the bot), day by day as recorded from ConnectsPlus
+const sc = ref(null)
+const scSearch = ref('')
+const scPeople = computed(() => (sc.value?.people || []).filter((p) =>
+  (p.name + ' ' + p.phone).toLowerCase().includes(scSearch.value.toLowerCase())))
+const SC_STATUS = { present: ['yes', '✔', 'Present'], not_out: ['yes', '✔', 'Present · not checked out'], absent: ['no', '✘', 'Not checked in'] }
+const scCell = (p, d) => SC_STATUS[p.calendar[d]] || ['future', '', d <= today ? 'Not recorded' : '']
+const scMonth = (p, key) => Object.entries(p.calendar).filter(([d, v]) => d.startsWith(key) && v !== 'absent').length
+async function loadSaved() {
+  const [s, e] = range.value
+  try { sc.value = await api.get(`/api/attendance/saved-contacts?start=${ymd(s)}&end=${ymd(e)}`) } catch (e) { sc.value = null }
+}
+
 async function load() {
   error.value = ''
   loading.value = true
+  loadSaved()
   try {
     report.value = await api.get(`/api/attendance/report?${query.value}`)
   } catch (e) {
@@ -177,10 +191,38 @@ watch([range, selected], load, { deep: true })
     <div>
       <p v-if="error" class="err">{{ error }}</p>
       <p v-if="loading" class="muted">Loading…</p>
+      <div v-if="sc" class="panel scroll">
+        <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 8px">
+          <h3>Saved contacts <small class="muted">(live from ConnectsPlus · {{ sc.people.length }} people)</small></h3>
+          <input v-model="scSearch" placeholder="Search name or number" />
+        </div>
+        <p class="muted" style="font-size: 12px; margin-top: 0">Recorded every 10 minutes from ConnectsPlus, starting 23 Dec 2026. Empty days were not recorded.</p>
+        <p v-if="!sc.people.length" class="muted">No saved contacts yet.</p>
+        <table v-else class="gridtable">
+          <thead>
+            <tr>
+              <th>Name</th><th>Present</th><th>Absent</th>
+              <template v-if="monthly"><th v-for="m in monthKeys" :key="m">{{ MONTHS[+m.slice(5) - 1] }} {{ m.slice(2, 4) }}</th></template>
+              <template v-else><th v-for="d in dayList" :key="d" :class="{ today: d === today }">{{ d.slice(8) }}</th></template>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="p in scPeople" :key="p.phone">
+              <td :title="'+' + p.phone">{{ p.name }}</td>
+              <td>{{ p.present }}</td><td :class="{ err: p.absent }">{{ p.absent }}</td>
+              <template v-if="monthly"><td v-for="m in monthKeys" :key="m">{{ scMonth(p, m) || '–' }}</td></template>
+              <template v-else>
+                <td v-for="d in dayList" :key="d" :class="scCell(p, d)[0]" :title="scCell(p, d)[2]">{{ scCell(p, d)[1] }}</td>
+              </template>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
       <template v-if="report">
         <div class="panel">
-          <h3>Summary</h3>
-          <p v-if="!report.people.length" class="muted">No people.</p>
+          <h3>Face-scan summary</h3>
+          <p v-if="!report.people.length" class="muted">No one registered with a face profile.</p>
           <div v-else class="summary-wrap"><table>
             <thead><tr><th>Name</th><th>Present</th><th class="hide-sm">Days</th><th class="hide-sm">Absent</th><th class="hide-sm">Leave</th>
               <th class="hide-sm">Hours</th><th>Attendance</th></tr></thead>
