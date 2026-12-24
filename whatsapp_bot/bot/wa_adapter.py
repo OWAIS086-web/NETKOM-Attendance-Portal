@@ -418,6 +418,13 @@ def run(cfg: Config, handler: AttendanceHandler) -> None:
 
     online = threading.Event()
 
+    def direct(phone: str, text: str) -> None:
+        """HR requests to Syed Bilal Akbar, feedback to Awais (handler.direct_send)."""
+        jid = build_jid(phone)
+        show_typing(client, jid, text)
+        client.send_message(jid, text)
+    handler.direct_send = direct
+
     def outbox_loop():
         """Reminders and leave decisions: ask the portal every minute while connected."""
         def send(phone: str, text: str) -> None:

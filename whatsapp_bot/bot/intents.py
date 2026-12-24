@@ -19,6 +19,7 @@ GUIDE = "guide"                                      # picture guide: checking i
 CHAT = "chat"                                        # small talk: who are you, compliments, love, bye
 HR_GUIDE = "hr_guide"                                # picture guide: HR requests on the app
 APP_CHECKED_IN = "app_checked_in"                    # "I checked in on the app (ConnectsPlus)"
+FEEDBACK = "feedback"                                # menu 8: feedback, sent straight to the team
 CONFIRM = "confirm"                                  # "am I present? can you confirm my check-in?"
 NEGATIONS = {"not", "can't", "cant", "cannot", "unable", "nahi", "nhi", "didn't", "didnt", "couldn't", "couldnt",
              "won't", "wont", "isn't", "doesn't", "problem", "issue"}
@@ -77,6 +78,8 @@ PHRASES = {
                      "app par laga", "app pe laga", "app pr laga", "attendance laga di", "haziri laga di",
                      "hazri laga di", "laga di hai", "laga li hai", "check in kar liya", "check in kar li",
                      "checkin kar li", "checked in already", "did it on the app", "did check in"],
+    FEEDBACK: ["feedback", "give feedback", "send feedback", "suggestion", "suggestions", "i suggest", "rai dena",
+               "raye", "mashwara", "review"],
     CONFIRM: ["can you confirm", "could you confirm", "please confirm", "pls confirm", "plz confirm", "confirm me",
               "confirm to me", "confirm my", "confirm it", "confirm if", "confirm that", "confirm kar", "confirm karo",
               "confirm krdo", "confirm kardo", "confirm kr", "am i present", "am i marked", "am i checked in",
@@ -136,9 +139,9 @@ WORDS = {
 # Answers to the follow-up question: a number or one of these words.
 MENU = ("1️⃣ Mark my attendance\n2️⃣ Problem in attendance\n3️⃣ I am on leave\n"
         "4️⃣ I forgot my login\n5️⃣ Help\n6️⃣ Guide: how to mark attendance in the app (pictures)\n"
-        "7️⃣ Guide: how to send an HR request in the app (pictures)\n\nReply with the number, or just tell me in your own words.")
+        "7️⃣ Guide: how to send an HR request in the app (pictures)\n8️⃣ Feedback\n\nReply with the number, or just tell me in your own words.")
 CLARIFY = "🤔 Sorry, I did not quite understand. What would you like to do?\n\n" + MENU
-CHOICES = {"1": ATTENDANCE, "2": APP_PROBLEM, "3": LEAVE, "4": FORGOT_LOGIN, "5": TUTORIAL, "6": GUIDE, "7": HR_GUIDE}
+CHOICES = {"1": ATTENDANCE, "2": APP_PROBLEM, "3": LEAVE, "4": FORGOT_LOGIN, "5": TUTORIAL, "6": GUIDE, "7": HR_GUIDE, "8": FEEDBACK}
 
 
 FIXED_PHRASES = ("it works", "it's working", "its working", "working now", "works now", "solved", "fixed",

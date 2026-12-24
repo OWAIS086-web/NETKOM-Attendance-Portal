@@ -113,6 +113,8 @@ CONVO_MAX_AGE_S = 24 * 3600        # how long the bot remembers what it asked in
 LEAVE_FOLLOW_EVERY_S = 2 * 3600    # follow up on a leave request that was not sent yet ...
 LEAVE_MAX_FOLLOWUPS = 3            # ... at most this many times,
 FOLLOW_HOURS = (8, 20)             # and only between these hours (local time)
+HR_PHONE = "971565014979"         # Syed Bilal Akbar: every HR request is forwarded here (setting "hr_phone")
+FEEDBACK_PHONE = "923139255180"   # Awais Saeed: menu 8 feedback goes here (setting "feedback_phone")
 MAX_TEXT_REPLIES_PER_HOUR = 60   # per number; then one "please wait" note, then quiet
 RULES_TTL_S = 120
 SETTINGS_TTL_S = 120
@@ -133,7 +135,7 @@ STATUS_STICKER = {
     "checkout_help": "checkout", "leave_asked": "leave", "leave_requested": "leave",
     "problem_asked": "problem", "problem_forwarded": "problem", "marked": "marked", "checked_out": "workdone",
     "registered": "registered",
-    "joke": "laugh", "menu": "bot", "complaint": "unclear", "hello_again": "laugh", "about_creator": "creator", "about_bilal": "bilal", "about_developer": "developer",
+    "feedback_sent": "praise", "joke": "laugh", "menu": "bot", "complaint": "unclear", "hello_again": "laugh", "about_creator": "creator", "about_bilal": "bilal", "about_developer": "developer",
 }
 
 
@@ -220,7 +222,8 @@ class AttendanceHandler:
         self._senders_day = ""
         self._last_joke: dict[str, str] = {}                  # phone -> last joke told (never twice in a row)
         self._hellos: dict[str, list[float]] = {}
-        self._waited: dict[str, float] = {}                    # phone -> when the "please wait" note was sent              # phone -> when they said hello lately
+        self._waited: dict[str, float] = {}
+        self.direct_send: Callable[[str, str], None] | None = None   # (phone, text) to any chat; set by the adapter                    # phone -> when the "please wait" note was sent              # phone -> when they said hello lately
         self._last_sticker: dict[str, Path] = {}             # phone -> the sticker sent last (never twice in a row)
         self._here_today: dict[str, str] = {}    # last 9 digits -> day they checked in with a photo here
         self._contacts_next = 0.0                 # the bot phone's contacts are read again after this time                    # day the numbers that wrote to the bot were read from the portal
@@ -345,6 +348,48 @@ class AttendanceHandler:
         """Someone not on the employee list: person_id 0, named as saved on the bot phone."""
         return Employee(phone=phone, person_id=0, name=(self.state.saved_contact(phone) or "").strip())
 
+    def _notify(self, key: str, default: str, text: str) -> bool:
+        """Send a message to the HR / feedback number (settings hr_phone / feedback_phone). False when it could not."""
+        phone = "".join(ch for ch in str(self.bot_settings().get(key) or default) if ch.isdigit())
+        if not phone or self.direct_send is None:
+            log.warning("could not forward to %s: no sender", key)
+            return False
+        try:
+            self._throttle()
+            self.direct_send(phone, text)
+            self.chatlog.record(phone, "out", text)
+            return True
+        except Exception:   # noqa: BLE001
+            log.exception("could not forward to %s", key)
+            return False
+
+    def _to_hr(self, employee, what: str, details: str | None) -> None:
+        """Every HR request goes to Syed Bilal Akbar on WhatsApp too (it is also on the portal's Requests page)."""
+        who = employee.name or "Unknown name"
+        text = (f"📨 *New HR request*\n👤 {who} (+{employee.phone})\n📌 {what}"
+                + (f"\n📝 {details.strip()[:500]}" if details and details.strip() else "")
+                + f"\n\n_Sent by {self.bot_name()}. Also on the portal's Requests page. Reply to them on +"
+                f"{employee.phone}._")
+        self._notify("hr_phone", HR_PHONE, text)
+
+    def _feedback(self, msg, phone: str, employee, first: str) -> str:
+        """Menu 8: ask for the feedback, or (with text) send it to the team."""
+        text = (msg.text or "").strip()
+        filler = {"i", "want", "to", "give", "send", "a", "an", "some", "my", "me", "feedback", "review", "suggestion",
+                  "suggestions", "dena", "deni", "hai", "chahta", "chahti", "karna", "please", "have", "can", "do",
+                  "would", "like", "mujhe", "main", "mai", "ek", "share", "the", "team", "8"}
+        if not set(intents.normalise(text).split()) - filler:      # "8", "feedback", "i want to give feedback"
+            self.state.set_convo(phone, "feedback")
+            self._say(msg, f"💬 Sure {first}! Please type your *feedback* or suggestion in one message, and I will "
+                           "send it straight to the team. 🙂")
+            return "feedback_asked"
+        self.state.clear_convo(phone)
+        sent = self._notify("feedback_phone", FEEDBACK_PHONE,
+                            f"💬 *Feedback*\n👤 {employee.name or 'Unknown name'} (+{phone})\n📝 {text[:1000]}")
+        self._say(msg, f"🙏 Thank you {first}! Your feedback has been sent to the team. It really helps us improve. 💚"
+                  if sent else f"🙏 Thank you {first}! I have noted your feedback; the team can read it in this chat.")
+        return "feedback_sent"
+
     def _for_hr(self, msg, employee, what: str, kind: str = "problem", note: str | None = None) -> str:
         """A guest asked for something only HR can do for them (leave, help, login): it goes on the portal's
         Requests page with their number and name, and HR gets back to them."""
@@ -355,6 +400,8 @@ class AttendanceHandler:
                                    None if text in intents.CHOICES else text)
         except Exception as exc:   # noqa: BLE001  (HR still sees the chat)
             log.warning("could not save the request from %s: %s", mask_phone(employee.phone), str(exc)[:120])
+        self._to_hr(employee, what.capitalize() + " (not registered in the portal)",
+                    None if text in intents.CHOICES else text)
         self._say(msg, f"📨 Thank you{', ' + first[0] if first else ''}! I have noted your {what}. "
                        "*HR* can read this chat and will get back to you here.")
         return "noted_for_hr"
@@ -366,6 +413,10 @@ class AttendanceHandler:
         head = intents.normalise(text).split()[:1]
         if head and head[0] in ("remind", "reminder", "reminders"):
             return self._remind(msg, employee)
+        waiting = self.state.convo(phone, CONVO_MAX_AGE_S)
+        if waiting and waiting["topic"] == "feedback" and intents.normalise(text) not in intents.CHOICES \
+                and not intents.wants_menu(text):     # the feedback itself, whatever it says
+            return self._feedback(msg, phone, employee, first)
         if intents.wants_menu(text):           # "menu", "1 2 3 wala": always the numbered menu
             self.state.clear_convo(phone)
             self._say(msg, f"📋 Sure {first}! Here's what I can do for you:\n\n" + intents.MENU)
@@ -386,6 +437,8 @@ class AttendanceHandler:
         convo = self.state.convo(phone, CONVO_MAX_AGE_S)
         topic = convo["topic"] if convo else None
 
+        if intent == intents.FEEDBACK:
+            return self._feedback(msg, phone, employee, first)
         if topic == "leave":   # waiting for the dates of a leave request
             if intent == intents.NO:
                 self.state.clear_convo(phone)
@@ -657,6 +710,7 @@ class AttendanceHandler:
                           + self._here(phone, rules))
                 return "api_error"
             log.info("attendance problem from employee %s sent to HR", employee.person_id)
+            self._to_hr(employee, "Attendance problem", text)
             head = (problems.tips(kind, self._app()) if kind else
                     "📝 Thank you for explaining. I could not fix this myself, so I have sent your message to *HR*. "
                     "I will message you when HR has looked at it.")
@@ -684,6 +738,7 @@ class AttendanceHandler:
             self._say(msg, "⚠️ Attendance service is unavailable. Please try again shortly.")
             return "api_error"
         log.info("attendance problem from employee %s sent to HR (after tips)", employee.person_id)
+        self._to_hr(employee, f"Attendance problem: {label} (fix steps did not help)", text)
         self._say(msg, f"🙏 Sorry it still does not work, {first}. I have sent your problem (*{label}*) to *HR*; "
                        "I will message you when HR has looked at it.\n\n"
                        "📲 Until then, please check in here on WhatsApp: just send your "
@@ -747,6 +802,8 @@ class AttendanceHandler:
         when = s.strftime("%a %d %b") + ("" if e == s else f" to {e.strftime('%a %d %b')}")
         days = (e - s).days + 1
         log.info("leave request from employee %s", employee.person_id)
+        self._to_hr(employee, "Leave request", f"{when} ({days} day{'s' if days > 1 else ''}, {parsed['kind']})"
+                    + (f": {parsed['note']}" if parsed.get("note") else ""))
         self._say(msg, f"📝 Leave request sent to HR: *{when}* ({days} day{'s' if days > 1 else ''}, {parsed['kind']}).\n"
                        "I will message you when HR decides. Until it is approved, a day without check-in counts as absent.")
         return "leave_requested"
@@ -766,6 +823,7 @@ class AttendanceHandler:
                            "I will message you as soon as it is approved.")
             return "login_pending"
         log.info("login recovery request from employee %s", employee.person_id)
+        self._to_hr(employee, "Login recovery (forgot login)", None if note in intents.CHOICES else note)
         self._say(msg, "🔐 I sent your login recovery request to the *HR Manager* for approval.\n"
                        "I will message you here when it is approved; then HR will give you your login details.")
         return "login_requested"

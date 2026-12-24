@@ -412,3 +412,21 @@ def test_over_the_hourly_limit_one_wait_note_then_quiet(handler):
     assert len(handler.replies) == n + 1 and "try again in about" in handler.replies[-1]
     assert handler.handle_text(text_msg(handler, "hello")) == "rate_limited"
     assert len(handler.replies) == n + 1                       # told once, then quiet
+
+
+def test_hr_requests_go_to_bilal_and_feedback_to_awais(handler, cfg):
+    out = []
+    handler.direct_send = lambda phone, text: out.append((phone, text))
+    say = lambda t: handler.handle_text(text_msg(handler, t))  # noqa: E731
+    assert say("4") == "login_requested"                              # forgot login -> HR
+    assert out[-1][0] == "971565014979" and "Login recovery" in out[-1][1] and "+923001234567" in out[-1][1]
+    say("I am on leave tomorrow")
+    assert out[-1][0] == "971565014979" and "Leave request" in out[-1][1]
+    object.__setattr__(cfg, "reply_to_unauthorized", True)            # a number not in the portal: also to HR
+    handler.handle_text(text_msg(handler, "4", phone="971501112222"))
+    assert out[-1][0] == "971565014979" and "not registered in the portal" in out[-1][1]
+    assert "8️⃣ Feedback" in (say("menu") and handler.replies[-1])
+    assert say("8") == "feedback_asked" and "type your *feedback*" in handler.replies[-1]
+    assert say("the bot is useless sometimes, please add dark mode") == "feedback_sent"   # not a complaint reply
+    assert out[-1][0] == "923139255180" and "dark mode" in out[-1][1] and "Ali" in out[-1][1]
+    assert say("my suggestion: add a holiday calendar") == "feedback_sent"            # feedback in one go
