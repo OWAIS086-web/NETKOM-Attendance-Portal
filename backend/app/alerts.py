@@ -81,7 +81,7 @@ def gather() -> dict:
         status = json.loads(whatsapp_ctl.STATUS.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
-    return {"wanted": whatsapp_ctl.WANTED_FILE.exists(), "running": whatsapp_ctl._running(),
+    return {"wanted": whatsapp_ctl.WANTED_FILE.exists() and whatsapp_ctl.bot_enabled(), "running": whatsapp_ctl._running(),
             "linked": whatsapp_ctl._session_exists(), "revoked": whatsapp_ctl.REVOKED_FILE.exists(),
             "state": status.get("state"), "state_since": status.get("updated"), **disk_facts()}
 

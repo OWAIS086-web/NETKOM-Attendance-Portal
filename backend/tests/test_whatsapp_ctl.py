@@ -49,3 +49,15 @@ def test_stale_pid_file_is_ignored(env):
     (data / "bot.pid").write_text(f"{os.getpid()} 1.0")  # live PID but wrong start time = reused PID
     out, err = _worker(env, "from app import whatsapp_ctl as w\nprint(w._running())\n").communicate(timeout=60)
     assert out.strip() == "False", err
+
+
+def test_off_switch_stops_the_bot_and_keeps_it_off(env):
+    code = ("from pathlib import Path\nfrom fastapi import HTTPException\nfrom app import whatsapp_ctl as w\n"
+            "w.start_bot(); assert w._running()\n"
+            "w.set_enabled(w.Power(enabled=False), None); assert not w._running() and not w.bot_enabled()\n"
+            "try:\n    w.start_bot(); print('started')\nexcept HTTPException as e:\n    print(e.status_code)\n"
+            "(w.DATA / 'whatsapp_session.db').write_text('x'); w.autostart(); print(w._running())\n"
+            "print(w.set_enabled(w.Power(enabled=True), None)['running']); w.stop_bot()\n")
+    env = {**env, "WHATSAPP_AUTOSTART": "true"}
+    out, err = _worker(env, code).communicate(timeout=120)
+    assert out.split() == ["409", "False", "True"], err

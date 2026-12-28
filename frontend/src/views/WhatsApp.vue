@@ -29,6 +29,15 @@ async function act(path, confirmText) {
   error.value = ''
   try { await api.json(path, {}); await refresh() } catch (e) { error.value = e.message } finally { busy.value = false }
 }
+// The bot's ON/OFF switch: OFF stops it and keeps it off, even after the server restarts
+async function setPower(on) {
+  if (!on && !(await ask({ title: 'Turn the bot OFF?', message: 'The bot stops answering WhatsApp messages and sends no reminders.',
+    details: ['It stays off, also after the server restarts, until you turn it ON again.', 'WhatsApp stays linked: no new QR code is needed.'],
+    ok: 'Turn OFF', danger: true }))) return
+  busy.value = true; error.value = ''
+  try { await api.put('/api/whatsapp/enabled', { enabled: on }); await refresh() }
+  catch (e) { error.value = e.message } finally { busy.value = false }
+}
 async function loadRows() { rows.value = await api.get('/api/whatsapp/employees') }
 async function savePhones() {
   error.value = ''; saved.value = ''
@@ -84,7 +93,20 @@ onBeforeUnmount(() => clearInterval(timer))
 
 <template>
   <div class="panel">
-    <h2>WhatsApp attendance bot</h2>
+    <div class="cfg-head">
+      <h2>WhatsApp attendance bot</h2>
+      <div v-if="st" class="power" :class="st.enabled ? 'on' : 'off'">
+        <span>Bot is <b>{{ st.enabled ? 'ON' : 'OFF' }}</b></span>
+        <button class="switch" role="switch" :aria-checked="st.enabled" :disabled="busy"
+          :title="st.enabled ? 'Turn the bot off' : 'Turn the bot on'" @click="setPower(!st.enabled)">
+          <span class="knob"></span>
+        </button>
+      </div>
+    </div>
+    <p v-if="st && !st.enabled" class="warn">
+      The bot is turned <b>OFF</b>: it does not answer messages or send reminders, and it stays off after a server
+      restart. Turn it ON with the switch above.
+    </p>
     <p class="muted">
       Link a dedicated WhatsApp number. Employees then send a selfie to that number and their attendance
       is marked after their face is matched to their own profile.
@@ -117,7 +139,7 @@ onBeforeUnmount(() => clearInterval(timer))
     <p v-else-if="st?.state === 'connected'" class="ok">Linked and running. Attendance photos sent to this number are now processed.</p>
 
     <div class="wa-actions" v-if="st">
-      <button v-if="!st.running" :disabled="busy || !st.installed || !st.api_key_set" @click="act('/api/whatsapp/start')">
+      <button v-if="!st.running" :disabled="busy || !st.enabled || !st.installed || !st.api_key_set" @click="act('/api/whatsapp/start')">
         {{ st.linked ? 'Start bot' : 'Link WhatsApp (show QR)' }}
       </button>
       <button v-else class="ghost" :disabled="busy" @click="act('/api/whatsapp/stop')">Stop bot</button>
@@ -250,6 +272,16 @@ onBeforeUnmount(() => clearInterval(timer))
 </template>
 
 <style scoped>
+.power { display: flex; align-items: center; gap: 10px; font-size: 14px; }
+.power.on b { color: #15803d; }
+.power.off b { color: #b91c1c; }
+.switch { position: relative; width: 52px; height: 28px; padding: 0; border: none; border-radius: 999px;
+  background: #cbd5e1; cursor: pointer; transition: background .2s; }
+.power.on .switch { background: #16a34a; }
+.switch .knob { position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.3); transition: left .2s; }
+.power.on .switch .knob { left: 27px; }
+.switch:disabled { opacity: .6; cursor: default; }
 .wa-status { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 14px 0; }
 .wa-qr { display: flex; gap: 24px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
 .wa-qr img { width: 260px; height: 260px; background: #fff; padding: 10px; border-radius: 12px; image-rendering: pixelated; }

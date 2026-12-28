@@ -42,6 +42,7 @@ PID_FILE = DATA / "bot.pid"   # "<pid> <create_time>" of the running bot, shared
 LOCK_FILE = DATA / "bot.lock"
 REVOKED_FILE = DATA / "revoked"  # WhatsApp unlinked the device; shown until the next start
 WANTED_FILE = DATA / "wanted"    # HR started the bot and has not stopped it (alerts restart it)
+OFF_FILE = DATA / "bot_off"      # HR turned the bot OFF: it stays off (restarts, alerts) until turned ON again
 
 router = APIRouter(prefix="/api/whatsapp", tags=["whatsapp"])
 _lock = threading.Lock()  # threads of this process; the file lock covers other processes
@@ -113,8 +114,14 @@ def _session_exists() -> bool:
     return any(DATA.glob("whatsapp_session*"))
 
 
+def bot_enabled() -> bool:
+    return not OFF_FILE.exists()
+
+
 def start_bot() -> None:
     global _owned_pid
+    if not bot_enabled():
+        raise HTTPException(409, "The bot is turned OFF. Turn it ON first.")
     if not DEVICE_API_KEY:
         raise HTTPException(400, "Set DEVICE_API_KEY on the server first; the bot uses it to call this API")
     if not Path(BOT_PYTHON).exists():
@@ -154,7 +161,8 @@ def shutdown() -> None:
 
 def autostart() -> None:
     """Resume the bot after a server restart once WhatsApp has been linked."""
-    if os.getenv("WHATSAPP_AUTOSTART", "true").lower() == "true" and _session_exists() and DEVICE_API_KEY:
+    if os.getenv("WHATSAPP_AUTOSTART", "true").lower() == "true" and _session_exists() and DEVICE_API_KEY \
+            and bot_enabled():
         try:
             start_bot()
         except HTTPException:
@@ -183,7 +191,7 @@ def status(_=Depends(current_hr)):
         REVOKED_FILE.touch()
     if REVOKED_FILE.exists() and not _running():
         data = {"state": "logged_out", "qr": None}
-    return {**data, "running": _running(), "installed": installed, "linked": _session_exists(),
+    return {**data, "enabled": bot_enabled(), "running": _running(), "installed": installed, "linked": _session_exists(),
             "api_key_set": bool(DEVICE_API_KEY), "mapped": _read_map().__len__()}
 
 
@@ -191,6 +199,25 @@ def status(_=Depends(current_hr)):
 def start(_=Depends(current_hr)):
     start_bot()
     return {"ok": True}
+
+
+class Power(BaseModel):
+    enabled: bool
+
+
+@router.put("/enabled")
+def set_enabled(body: Power, _=Depends(current_hr)):
+    """The bot's ON/OFF switch. OFF stops it and keeps it off; ON starts it again (when WhatsApp is linked)."""
+    DATA.mkdir(parents=True, exist_ok=True)
+    if not body.enabled:
+        OFF_FILE.touch()
+        WANTED_FILE.unlink(missing_ok=True)
+        stop_bot()
+        return {"enabled": False, "running": _running()}
+    OFF_FILE.unlink(missing_ok=True)
+    if _session_exists() and not _running():
+        start_bot()
+    return {"enabled": True, "running": _running()}
 
 
 @router.post("/stop")
