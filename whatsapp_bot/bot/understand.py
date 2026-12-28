@@ -140,6 +140,30 @@ def introduced_name(text: str, saved_name: str = "") -> str | None:
     return None
 
 
+def loose_name(text: str) -> str | None:
+    """The bot asked "what is your name?": a reply of 1-4 plain words ("sheryar", "ali raza") is the name."""
+    seg = _clean(text)
+    found = _name_words(seg)
+    rest = [w for w in seg.split() if w not in _FILLER]
+    if found and len(found) == len(rest) and intents.classify(text) in (None, intents.GREETING):
+        return " ".join(w.capitalize() for w in found)
+    return None
+
+
+def employee_id(text: str, waiting: bool = False) -> str | None:
+    """ "Employee id: 20001029411523", "my id is 251", "emp code 1234"; when the bot asked for it, any number
+    that is not a phone number ("251", "20001029411523")."""
+    t = _clean(text)
+    m = re.search(r"\b(?:employee|emp|staff|resource|my)?\s*(?:id|code|no|number)\s*(?:is\s*)?(\d{2,20})\b", t)
+    if m:
+        return m.group(1)
+    if waiting:
+        for num in re.findall(r"\b\d{2,20}\b", t):
+            if not (len(num) >= 10 and num[:1] == "0" or len(num) >= 11 and num[:2] in ("92", "97", "91")):
+                return num
+    return None
+
+
 def only_a_name(text: str, saved_name: str = "") -> bool:
     """The message is just a greeting and/or a name, nothing else to answer."""
     name = introduced_name(text, saved_name)
@@ -237,3 +261,60 @@ def praise(text: str) -> bool:
 
 def laugh(text: str) -> bool:
     return bool(re.fullmatch(r"(he){2,}h?|(ha){2,}h?|(hi){2,}|(ho){2,}|lol+|lmao|😂+|🤣+", _clean(text) or text.strip()))
+
+
+# ------------------------------------------------------------------ other things employees may ask
+# kind -> pattern (on the cleaned, lower-case text). FORWARD_KINDS go to HR; the rest the bot answers itself.
+MORE = [
+    ("salary", r"\b(salary|salry|tankhwa|tankha|payslip|pay slip|payment not|not paid|paisay|paise nahi|"
+               r"salary kab|when salary|salary late|salary nahi)\b"),
+    ("leave_balance", r"\b(leave balance|leaves left|remaining leave|how many leave|kitni chutti|kitni leave|"
+                      r"annual leave left|balance leave)\b"),
+    ("leave_status", r"\b(leave status|leave approved|leave approve|is my leave|meri leave|leave ka kya|"
+                     r"leave accepted|leave reject|status of my leave)\b"),
+    ("holiday", r"\b(holiday|holidays|chutti hai|off hai|is tomorrow off|tomorrow off|public holiday|"
+                r"eid ki chutti|office band|office closed|office open)\b"),
+    ("late", r"\b(will be late|i am late|i'm late|im late|running late|late ho|late hon|late hun|der ho|"
+             r"der se|thora late|little late|traffic|late aun|late aaun|late aa)\b"),
+    ("early", r"\b(leave early|leaving early|go early|early leave|half day|halfday|short leave|jaldi ja|"
+              r"jaldi jana|early off|early chutti)\b"),
+    ("site", r"\b(client site|field visit|field work|on site visit|another site|other site|outside office|"
+             r"out of office|site visit|working from home|work from home|wfh|remote work)\b"),
+    ("contact_hr", r"\b(talk to hr|speak to hr|call hr|hr number|hr ka number|hr contact|contact hr|hr kaun|"
+                   r"who is hr|talk to a human|real person|talk to someone|baat karni|manager se baat|"
+                   r"talk to (my )?(supervisor|manager)|supervisor se baat|supervisor ka number)\b"),
+    ("number_change", r"\b(new number|number change|change number|changed my number|naya number|"
+                      r"number badal|other number|another number)\b"),
+    ("duty_time", r"\b(office time|office timing|duty time|duty timing|shift time|shift timing|working hours|"
+                  r"duty kab|office kab|kitne baje|what time.{0,15}(start|check in|come|office)|timing kya)\b"),
+    ("app_link", r"\b(app link|download link|link bhejo|link send|where.{0,10}download|download.{0,12}app|"
+                 r"app kahan|play store|app store|apk)\b"),
+    ("datetime", r"\b(aaj kya date|what is the date|today date|today's date|date kya|time kya|what time is it|"
+                 r"what is the time|kitne bje|kya time)\b"),
+    ("festival", r"\b(eid mubarak|ramadan mubarak|ramzan mubarak|jumma mubarak|jummah mubarak|happy new year|"
+                 r"new year|merry christmas|happy diwali|diwali|happy holi|happy eid|mubarak ho)\b"),
+    ("sorry", r"^(sorry|sory|maaf|maafi|my bad|oops)\b"),
+    ("wait", r"^(wait|ruko|one minute|1 minute|ek minute|just a minute|hold on|ok wait|thora ruko)\b"),
+    ("test", r"^(test|testing|check|hello test|bot test)$"),
+    ("yes", r"^(yes|yess|yeah|yup|ji|jee|haan|han|haa|g|ok ji|ji haan|sure|alright|theek hai|thik hai|ok sir|"
+            r"okay sir|done|acha|achha|accha|ok)$"),
+]
+FORWARD_KINDS = {"salary": "Salary question", "leave_balance": "Leave balance question",
+                 "holiday": "Holiday / office open question", "late": "Coming late today",
+                 "early": "Leaving early / half day", "site": "Working away from the office today",
+                 "contact_hr": "Wants to talk to HR", "number_change": "Phone number change",
+                 "duty_time": "Duty time question", "leave_status": "Asks about their leave request"}
+_EMOJI_ONLY = {"👍": "yes", "👌": "yes", "🙏": "thanks", "❤️": "love", "❤": "love", "😊": "smile", "🙂": "smile",
+               "😀": "smile", "😁": "smile", "✅": "yes", "💯": "yes", "👋": "hi"}
+
+
+def more(text: str) -> str | None:
+    """Which of the other questions (MORE) this is, or None."""
+    raw = (text or "").strip()
+    if raw and all(ch in "".join(_EMOJI_ONLY) + " \ufe0f" for ch in raw):
+        return "emoji:" + _EMOJI_ONLY.get(raw.replace(" ", "")[:2], _EMOJI_ONLY.get(raw[:1], "smile"))
+    t = _clean(text)
+    for kind, rx in MORE:
+        if re.search(rx, t):
+            return kind
+    return None

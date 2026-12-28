@@ -142,6 +142,11 @@ class AttendanceApi:
         return self._json("POST", "/api/bot/guest-request",
                           {"phone": phone, "name": name[:100], "kind": kind, "note": (note or "")[:300] or None})
 
+    def save_identity(self, phone: str, name: str, employee_id: str) -> dict:
+        """Name / employee ID that someone not saved on the bot phone sent (portal's Saved contacts page)."""
+        return self._json("POST", "/api/bot/identity", {"phone": phone, "name": (name or "")[:100],
+                                                        "employee_id": (employee_id or "")[:30]})
+
     def contacts_sync(self) -> dict:
         """{"pending": bool}: HR pressed Sync on the Saved contacts page (GET /api/bot/contacts/sync)."""
         return self._json("GET", "/api/bot/contacts/sync")

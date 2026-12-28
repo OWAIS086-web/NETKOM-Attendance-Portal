@@ -25,6 +25,7 @@ class StateStore:
             CREATE TABLE IF NOT EXISTS wa_contacts(phone TEXT PRIMARY KEY, name TEXT, ts REAL);
             CREATE TABLE IF NOT EXISTS saved_contacts(phone TEXT PRIMARY KEY, name TEXT, ts REAL);
             CREATE TABLE IF NOT EXISTS names(phone TEXT PRIMARY KEY, name TEXT, ts REAL);
+            CREATE TABLE IF NOT EXISTS employee_ids(phone TEXT PRIMARY KEY, emp_id TEXT, ts REAL);
             CREATE TABLE IF NOT EXISTS group_msgs(chat TEXT, id TEXT, ts REAL, from_me INTEGER,
                                                   PRIMARY KEY(chat, id));
             """
@@ -131,6 +132,15 @@ class StateStore:
     def told_name(self, phone: str) -> str | None:
         with self._lock:
             row = self._db.execute("SELECT name FROM names WHERE phone=?", (phone,)).fetchone()
+        return row[0] if row else None
+
+    def set_employee_id(self, phone: str, emp_id: str) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO employee_ids VALUES(?,?,?)", (phone, emp_id, time.time()))
+
+    def told_id(self, phone: str) -> str | None:
+        with self._lock:
+            row = self._db.execute("SELECT emp_id FROM employee_ids WHERE phone=?", (phone,)).fetchone()
         return row[0] if row else None
 
     def saved_contact(self, phone: str) -> str | None:

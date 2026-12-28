@@ -100,6 +100,14 @@ class ConnectsPlus:
             raise ValueError("unexpected answer from ConnectsPlus")
         return data
 
+    def server_up(self) -> bool:
+        """Does the ConnectsPlus server answer right now (a short check, for "I can't log in")?"""
+        try:
+            r = self._client.get(PATH, headers={"Accept": "application/json"}, timeout=8.0)
+            return r.status_code < 500
+        except httpx.HTTPError:
+            return False
+
     def not_marked(self) -> list[dict]:
         """[{"resourceID", "name", "whatsAppNumber"}] of people with no check-in today."""
         return list(self._lists().get("notMarked") or [])

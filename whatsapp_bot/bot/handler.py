@@ -27,6 +27,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import random
+import re
 import secrets
 import threading
 import time
@@ -411,7 +412,8 @@ class AttendanceHandler:
     # Free-form chat: understood with bot/intents.py; no keywords or menus are required.
     def _converse(self, msg: IncomingText, phone: str, employee) -> str:
         text = msg.text.strip()
-        told = understand.introduced_name(text, employee.name or "")
+        had_name = self.state.told_name(phone)
+        told = understand.introduced_name(re.sub(r"\d+", " ", text), employee.name or "")
         if told and (not employee.name or understand.wants_rename(text)):
             self.state.set_name(phone, told)               # "I am Adnan Aslam", "call me Sheryar"
         name = self.state.told_name(phone)
@@ -447,6 +449,9 @@ class AttendanceHandler:
 
         if intent == intents.FEEDBACK:
             return self._feedback(msg, phone, employee, first)
+        who_status = self._identify(msg, phone, employee, text, intent, topic, had_name)
+        if who_status:
+            return who_status
         if topic == "leave":   # waiting for the dates of a leave request
             if intent == intents.NO:
                 self.state.clear_convo(phone)
@@ -616,6 +621,11 @@ class AttendanceHandler:
                            f"your account and get back to you here.\n\n📲 Until then, mark your attendance right "
                            f"here: {self._how_short(self.rules_for(employee))}")
             return "login_more"
+        other = understand.more(text)
+        if other and (other in understand.FORWARD_KINDS or topic in (None, "clarify", "identify")):
+            done = self._more(msg, phone, employee, first, text, other, intent)
+            if done:
+                return done
         if understand.past_attendance(text):
             self._forward(employee, "Attendance for a past day (missed / forgot)", text)
             rules = self.rules_for(employee)
@@ -675,6 +685,144 @@ class AttendanceHandler:
             return "mark_here"
         return None
 
+    ASK_ID_EVERY_S = 24 * 3600      # ask an unknown number for name + ID at most once a day (no nagging)
+
+    def _identify(self, msg, phone: str, employee, text: str, intent, topic, had_name) -> str | None:
+        """A number not saved on the bot phone and not in the portal: ask for the full name and employee ID,
+        and save what they send (bot state + the portal's Saved contacts page). None: carry on as usual."""
+        if employee.person_id or (employee.name or "").strip():
+            return None
+        known_id = self.state.told_id(phone)
+        if had_name and known_id:
+            return None
+        waiting = topic == "identify"
+        name = self.state.told_name(phone) if self.state.told_name(phone) != had_name else None
+        if waiting and not name and not had_name:
+            name = understand.loose_name(re.sub(r"\b(employee|emp|id|code|no|number|is|my)\b|\d+", " ", text,
+                                                flags=re.I))
+            if name:
+                self.state.set_name(phone, name)
+        emp_id = None if known_id or text in intents.CHOICES else understand.employee_id(text, waiting=waiting)
+        if emp_id:
+            self.state.set_employee_id(phone, emp_id)
+        if name or emp_id:
+            try:
+                self.api.save_identity(phone, name or "", emp_id or "")
+            except Exception as exc:   # noqa: BLE001  (kept in the bot; the next one is sent again)
+                log.warning("could not save the identity of %s: %s", mask_phone(phone), str(exc)[:120])
+        full_name, full_id = self.state.told_name(phone), self.state.told_id(phone)
+        first = next((w for w in (full_name or "").split() if w.lower() not in ("md", "mohd", "engr", "syed")),
+                     (full_name or "there").split()[0] if full_name else "there")
+        bare = re.sub(r"\b(employee|emp|id|code|no|number)\b|\d+", " ", text, flags=re.I)
+        just_identity = (name or emp_id) and (understand.only_a_name(bare) or not bare.strip(" ,.:-/\n")
+                                              or understand.id_or_number(text) or waiting
+                                              and intent in (None, intents.GREETING, intents.THANKS))
+        if (name or emp_id) and full_name and full_id:
+            self.state.clear_convo(phone)
+            if not just_identity:
+                return None                               # saved; now answer what else they asked
+            self._say(msg, f"✅ Thank you, *{first}*! I've saved your name and employee ID (*{full_id}*).\n\n"
+                           "How can I help you?\n\n" + intents.MENU)
+            return "identified"
+        if just_identity:
+            self.state.set_convo(phone, "identify")
+            if full_name:
+                self._say(msg, f"😊 Nice to meet you, *{first}*! 👋 Please also send me your *employee ID* "
+                               "(for example *12345*), so HR knows who you are.")
+                return "ask_employee_id"
+            self._say(msg, f"👍 Thank you, I've saved your employee ID *{full_id}*. And your *full name*, please?")
+            return "ask_name"
+        if intent == intents.GREETING and not waiting \
+                and not self.state.app_sent(f"askid:{phone}:{int(self._now() // self.ASK_ID_EVERY_S)}"):
+            self.state.mark_app_sent(f"askid:{phone}:{int(self._now() // self.ASK_ID_EVERY_S)}")
+            self.state.set_convo(phone, "identify")
+            salam = any(w in intents.normalise(text) for w in ("salam", "aoa", "assalam", "alaikum", "alikum"))
+            hello = "Wa Alaikum Assalam" if salam else "Hello"
+            ask = ("full name" if not full_name else "") + (" and " if not full_name and not full_id else "") \
+                + ("*employee ID*" if not full_id else "")
+            ask = ask.replace("full name", "*full name*")
+            reply = (f"👋 {hello}{' *' + first + '*' if full_name else ''}! I'm *{self.bot_name()}*, the AI assistant "
+                     f"for {strangers.COMPANY} employees.\n\nI don't have your details yet. Please send me your "
+                     f"{ask}, for example:\n*Ali Khan, ID 12345*")
+            if not self._send_logo(msg, reply):
+                self._say(msg, reply)
+            return "ask_identity"
+        return None
+
+    MORE_REPLIES = {
+        "salary": "💰 {first}, salary questions are handled by *HR*, so I've sent your message to them. "
+                  "They will reply to you here.",
+        "leave_balance": "📊 {first}, HR keeps your leave balance, so I've asked them for it. They will reply "
+                         "to you here.",
+        "leave_status": "📨 {first}, HR decides leave requests. I've reminded them about yours, and I'll message "
+                        "you here as soon as they decide.",
+        "holiday": "📅 Good question, {first}! HR announces holidays, so I've asked them. They will reply here. "
+                   "Until then, please check in as usual.",
+        "late": "👍 Thanks for telling me, {first}! I've let *HR* know you'll be late today. Please check in as "
+                "soon as you arrive: {how}",
+        "early": "👍 Noted, {first}. I've told *HR* you need to leave early. If it is a half or full day off, "
+                 "please also apply for leave (menu *3*). Remember to *check out* before you go.",
+        "site": "👍 Noted, {first}! I've told *HR* you're working away from the office today. You can still mark "
+                "your attendance right here: {how}",
+        "contact_hr": "📞 Sure, {first}! I've told *HR* you want to talk to them; they will contact you here soon.",
+        "number_change": "📱 Thanks, {first}! I've sent your number change to *HR* so they can update it. If you "
+                         "haven't yet, please write your *new number* here.",
+        "duty_time": "⏰ Duty times depend on your site and shift, {first}, so I've asked *HR* to tell you yours. "
+                     "They will reply to you here.",
+    }
+
+    def _more(self, msg, phone: str, employee, first: str, text: str, kind: str, intent) -> str | None:
+        """The other everyday questions (understand.MORE). None: not answered here."""
+        rules = self.rules_for(employee)
+        if kind in understand.FORWARD_KINDS:
+            self._forward(employee, understand.FORWARD_KINDS[kind], text)
+            reply = self.MORE_REPLIES[kind].format(first=first, how=self._how_short(rules))
+            hr = str(self.bot_settings().get("hr_contact") or "").strip()
+            if kind == "contact_hr" and hr:
+                reply += f"\n\nYou can also reach HR at: *{hr}*"
+            self._say(msg, reply)
+            return f"hr_{kind}"
+        if kind == "app_link":
+            self._say(msg, problems.tips(problems.INSTALL, self._app()) + "\n\n" + self._here(phone, rules))
+            return "app_link"
+        if kind == "datetime":
+            now = datetime.now()
+            self._say(msg, f"📅 Today is *{now:%A, %d %B %Y}* and the time is *{now:%H:%M}*.")
+            return "datetime"
+        if kind == "festival":
+            t = intents.normalise(text)
+            wish = ("🎆 Happy New Year to you too" if "new year" in t else
+                    "🎄 Merry Christmas to you too" if "christmas" in t else
+                    "🪔 Happy Diwali to you too" if "diwali" in t else "🌙 Khair Mubarak")
+            self._say(msg, f"{wish}, {first}! Wishing you and your family lots of happiness. 💚\n\n"
+                           "Anything I can help you with today?")
+            return "festival"
+        if intent not in (None, intents.CHAT) and not kind.startswith("emoji:"):
+            return None                       # "ok" stays a thanks, "check" stays attendance...
+        if kind == "sorry":
+            self._say(msg, f"😊 No problem at all, {first}! How can I help you?")
+            return "sorry"
+        if kind == "wait":
+            self._say(msg, f"👍 Sure, take your time, {first}. I'm here.")
+            return "wait"
+        if kind == "test":
+            self._say(msg, f"✅ Yes {first}, I'm working fine! How can I help you?\n\n" + intents.MENU)
+            return "test"
+        if kind in ("yes", "emoji:yes", "emoji:smile"):
+            self._say(msg, f"👍 Great, {first}! Anything else I can help with? Type *menu* to see everything I "
+                           "can do.")
+            return "ack"
+        if kind == "emoji:thanks":
+            self._say(msg, f"🙏 You're welcome, {first}! Anything else I can help with?")
+            return "thanks"
+        if kind == "emoji:love":
+            self._say(msg, self._chat("love", first))
+            return "small_talk"
+        if kind == "emoji:hi":
+            self._say(msg, f"👋 Hello {first}! How can I help you?\n\n" + intents.MENU)
+            return "greeted_short"
+        return None
+
     def _forward(self, employee, what: str, text: str) -> None:
         """Put it on the portal's Requests page and send it to HR on WhatsApp."""
         try:
@@ -686,12 +834,44 @@ class AttendanceHandler:
             log.warning("could not save the request from %s: %s", mask_phone(employee.phone), str(exc)[:120])
         self._to_hr(employee, what, text)
 
+    SERVER_CHECK_S = 120            # one server check answers everyone who asks within 2 minutes
+    SERVER_ALERT_S = 3600           # tell HR "the Connect server is down" at most once an hour
+
+    def _server_down(self) -> bool:
+        """The ConnectsPlus server does not answer (checked at most every SERVER_CHECK_S). False when the bot has
+        no ConnectsPlus address (it cannot tell)."""
+        if self.connects is None or not hasattr(self.connects, "server_up"):
+            return False
+        now = self._now()
+        last = getattr(self, "_server_seen", None)
+        if last is None or now - last[0] >= self.SERVER_CHECK_S:
+            try:
+                up = bool(self.connects.server_up())
+            except Exception:   # noqa: BLE001
+                up = False
+            self._server_seen = last = (now, up)
+            if not up:
+                log.warning("ConnectsPlus server is not answering")
+        return not last[1]
+
     def _login_help(self, msg, phone: str, employee, first: str, text: str) -> str:
-        """Can't log in to the Connect app: fix steps, the problem to HR, and check in here meanwhile."""
+        """Can't log in to the Connect app: first check the ConnectsPlus server. Down: tell them it is the
+        server (not their phone or password). Up: fix steps, the problem to HR, and check in here meanwhile."""
         rules = self.rules_for(employee)
         note = None if text in intents.CHOICES else text
         self.state.set_convo(phone, "login")
         here = f"\n\n📲 Until it works, mark your attendance right here: {self._how_short(rules)}"
+        if self._server_down():
+            slot = int(self._now() // self.SERVER_ALERT_S)
+            if not self.state.app_sent(f"server_down:{slot}"):
+                self.state.mark_app_sent(f"server_down:{slot}")
+                self._notify("hr_phone", HR_PHONE, "⚠️ *Connect server is not working*\nThe ConnectsPlus server "
+                             f"is not answering, so employees cannot log in. First report: {employee.name or ''} "
+                             f"(+{employee.phone}).\n\n_Sent by {self.bot_name()}._")
+            self._say(msg, f"⚠️ Sorry {first}, the *{self._app()}* server is *not working right now*, so nobody "
+                           "can log in at the moment. It is *not* your phone or your password. 🙏\n\n"
+                           "Please try again in a little while. HR has been told." + here)
+            return "server_down"
         tips = f"🔐 Sorry {first}, let's fix your *{self._app()}* login. Please try this:\n{self.LOGIN_TIPS}\n\n"
         if not employee.person_id:
             try:

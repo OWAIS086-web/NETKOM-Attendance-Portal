@@ -45,7 +45,7 @@ const counts = computed(() => ({
   saved: rows.value.filter((r) => r.saved).length,
 }))
 const list = computed(() => rows.value.filter((r) =>
-  !q.value || `${r.name} ${r.phone}`.toLowerCase().includes(q.value.toLowerCase())))
+  !q.value || `${r.name} ${r.phone} ${r.employee_id || ''}`.toLowerCase().includes(q.value.toLowerCase())))
 const plus = (p) => (p ? '+' + p : '')
 </script>
 
@@ -78,12 +78,14 @@ const plus = (p) => (p ? '+' + p : '')
     <p v-if="!loading && !list.length" class="muted">{{ rows.length ? 'No match.' : 'No one has chatted with the bot yet.' }}</p>
     <div v-else class="scroll">
       <table>
-        <thead><tr><th>#</th><th>Name</th><th>WhatsApp number</th><th>Saved on phone</th></tr></thead>
+        <thead><tr><th>#</th><th>Name</th><th>WhatsApp number</th><th>Employee ID</th><th>Saved on phone</th></tr></thead>
         <tbody>
           <tr v-for="(r, i) in list" :key="r.phone">
             <td class="muted">{{ i + 1 }}</td>
-            <td><b>{{ r.name || '(no name)' }}</b></td>
+            <td><b>{{ r.name || '(no name)' }}</b>
+              <div v-if="r.told_name && !r.saved" class="muted small">told the bot</div></td>
             <td>{{ plus(r.phone) }}</td>
+            <td>{{ r.employee_id || '—' }}</td>
             <td><span class="badge" :class="r.saved ? 'ok' : 'info'">{{ r.saved ? 'Yes' : 'No' }}</span></td>
           </tr>
         </tbody>

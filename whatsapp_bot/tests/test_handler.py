@@ -152,8 +152,9 @@ def test_text_from_unregistered_number(handler, cfg, backend):
     assert handler.handle_text(text_msg(handler, "hi", phone="15550001111")) == "unauthorized"
     assert handler.replies == []
     object.__setattr__(cfg, "reply_to_unauthorized", True)
-    assert handler.handle_text(text_msg(handler, "hi", phone="15550001111")) == "greeted"   # same chat as everyone
+    assert handler.handle_text(text_msg(handler, "hi", phone="15550001111")) == "ask_identity"   # name + ID first
     assert "Rehnuma" in handler.replies[0] and "not registered" not in handler.replies[0]
+    assert "*employee ID*" in handler.replies[0]
     assert handler.handle_text(text_msg(handler, "the app keeps crashing", phone="15550001111")) == "problem_crash"
     assert handler.handle_text(text_msg(handler, "I need leave tomorrow", phone="15550001111")) == "noted_for_hr"
     assert "HR" in handler.replies[-1] and "not registered" not in " ".join(handler.replies)
@@ -440,7 +441,7 @@ def test_real_messages_login_names_and_more(handler, cfg, backend):
     handler.connects = None
     g = "971500000001"                                                  # a number not in the portal
     say = lambda t, p=g: handler.handle_text(text_msg(handler, t, phone=p))  # noqa: E731
-    assert say("Manohar kumar gupta") == "introduced" and "Nice to meet you, *Manohar*" in handler.replies[-1]
+    assert say("Manohar kumar gupta") == "ask_employee_id" and "Nice to meet you, *Manohar*" in handler.replies[-1]
     assert say("Hi") == "greeted" and "*Manohar*" in handler.replies[-1]          # remembered
     assert say("Sir mera connect log in nhi ho raha") == "noted_for_hr"
     assert "Forgot password" in handler.replies[-1] and "right here" in handler.replies[-1]
@@ -454,11 +455,11 @@ def test_real_messages_login_names_and_more(handler, cfg, backend):
     assert say("👆") == "ask_describe"
     assert say("I am not on leave") == "not_on_leave"
     assert say("Thanks I know how to mark attendance if any issue then will ask you") == "thanks"
-    assert say("Employee id: 20001029411523") == "noted_number"
+    assert say("Employee id: 20001029411523") == "identified" and "20001029411523" in handler.replies[-1]
     assert say("Kyaa baat hai👍") == "small_talk"
     assert say("Salam sir attendance nahi lag rahi ha meri chek kro please") == "mark_here"
-    assert say("Aslam o Alaikum", "971500000002") == "greeted" and "Wa Alaikum Assalam" in handler.replies[-1]
-    assert say("change my name to Sheryar", "971500000003") == "renamed" and "*Sheryar*" in handler.replies[-1]
+    assert say("Aslam o Alaikum", "971500000002") == "ask_identity" and "Wa Alaikum Assalam" in handler.replies[-1]
+    assert say("change my name to Sheryar", "971500000003") == "ask_employee_id" and "*Sheryar*" in handler.replies[-1]
     assert say("4") == "noted_for_hr"                                   # menu 4 still works
     assert say("I can't remember my login details", "923001234567") == "login_requested"   # registered employee
 
@@ -468,3 +469,82 @@ def test_screenshot_with_problem_words_is_answered_not_face_checked(handler, bac
     handler.direct_send = lambda phone, text: None
     st = handler.handle(make_msg(handler, caption="Aslam alikom bhai ye login NAHI ho Rahi hai"))
     assert st == "login_requested" and "login" in handler.replies[-1] and not backend.mark_fields
+
+
+def test_unknown_number_is_asked_for_name_and_id_and_both_are_saved(handler, cfg, backend):
+    object.__setattr__(cfg, "reply_to_unauthorized", True)
+    saved = []
+    handler.api.save_identity = lambda phone, name, emp: saved.append((phone, name, emp)) or {}
+    p = "971500000009"
+    say = lambda t: handler.handle_text(text_msg(handler, t, phone=p))  # noqa: E731
+    assert say("Hi") == "ask_identity"
+    assert "*full name* and *employee ID*" in handler.replies[-1] and "Ali Khan, ID 12345" in handler.replies[-1]
+    assert say("sheryar") == "ask_employee_id" and "*Sheryar*" in handler.replies[-1]
+    assert say("251") == "identified" and "*251*" in handler.replies[-1] and "1️⃣" in handler.replies[-1]
+    assert saved[-1] == (p, "", "251") and saved[0] == (p, "Sheryar", "")
+    assert handler.state.told_name(p) == "Sheryar" and handler.state.told_id(p) == "251"
+    assert say("Hi") == "greeted" and "*Sheryar*" in handler.replies[-1]          # known now: not asked again
+    q = "971500000010"                                                           # name and ID in one message
+    assert handler.handle_text(text_msg(handler, "Ali Khan, ID 12345", phone=q)) == "identified"
+    assert handler.state.told_name(q) == "Ali Khan" and handler.state.told_id(q) == "12345"
+    r = "971500000011"                                                           # a real request is answered first
+    assert handler.handle_text(text_msg(handler, "unable to login", phone=r)) == "noted_for_hr"
+
+
+def test_cant_login_checks_the_connect_server_first(handler, backend):
+    out = []
+    handler.direct_send = lambda phone, text: out.append((phone, text))
+
+    class Down:
+        up = False
+        def server_up(self):
+            return self.up
+        def lists(self):
+            return [], []
+    handler.connects = Down()
+    assert handler.handle_text(text_msg(handler, "login nahi ho raha")) == "server_down"
+    assert "server is *not working right now*" in handler.replies[-1] and "not* your phone" in handler.replies[-1]
+    assert len(out) == 1 and "Connect server is not working" in out[0][1] and not backend.helps
+    assert handler.handle_text(text_msg(handler, "unable to login")) == "server_down" and len(out) == 1   # HR told once
+    handler.connects.up = True
+    handler._server_seen = None                                          # the next check: server answers again
+    assert handler.handle_text(text_msg(handler, "unable to login")) == "login_requested"
+    assert "Forgot password" in handler.replies[-1]
+
+
+def test_connectsplus_server_up_check():
+    import httpx
+    from bot.app_reminders import ConnectsPlus
+    ok = ConnectsPlus("http://x", client=httpx.Client(base_url="http://x",
+                      transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"notMarked": []}))))
+    bad = ConnectsPlus("http://x", client=httpx.Client(base_url="http://x",
+                       transport=httpx.MockTransport(lambda r: httpx.Response(503))))
+    def boom(r):
+        raise httpx.ConnectError("down")
+    gone = ConnectsPlus("http://x", client=httpx.Client(base_url="http://x", transport=httpx.MockTransport(boom)))
+    assert ok.server_up() and not bad.server_up() and not gone.server_up()
+
+
+def test_other_everyday_questions_get_real_answers(handler, backend):
+    out = []
+    handler.direct_send = lambda phone, text: out.append((phone, text))
+    handler.connects = None
+    say = lambda t: handler.handle_text(text_msg(handler, t))  # noqa: E731
+    for text, status, hr_label in [
+            ("salary kab aayegi", "hr_salary", "Salary question"),
+            ("how many leaves left", "hr_leave_balance", "Leave balance"),
+            ("is my leave approved", "hr_leave_status", "leave request"),
+            ("kal chutti hai?", "hr_holiday", "Holiday"),
+            ("I will be late today traffic", "hr_late", "Coming late"),
+            ("I need half day today", "hr_early", "Leaving early"),
+            ("I am at client site today", "hr_site", "away from the office"),
+            ("I want to talk to HR", "hr_contact_hr", "talk to HR"),
+            ("I changed my number", "hr_number_change", "number change"),
+            ("office timing kya hai", "hr_duty_time", "Duty time")]:
+        assert say(text) == status, text
+        assert out[-1][0] == "971565014979" and hr_label.lower() in out[-1][1].lower(), text
+    for text, status in [("send app link", "app_link"), ("aaj kya date hai", "datetime"),
+                         ("Happy new year", "festival"), ("sorry", "sorry"), ("wait", "wait"), ("test", "test"),
+                         ("yes", "ack"), ("👍", "ack"), ("🙏", "thanks"), ("ok", "thanks")]:
+        assert say(text) == status, text
+    assert "Happy New Year" in handler.replies[-6] or any("Happy New Year" in r for r in handler.replies)

@@ -148,6 +148,41 @@ def save_contacts(items: list[ContactIn], replace: bool = False, db: Session = D
     return {"saved": len(items[:500]), "total": len(known)}
 
 
+TOLD_KEY = "wa_told"
+
+
+class IdentityIn(BaseModel):
+    phone: str = Field(min_length=1, max_length=20)
+    name: str = Field("", max_length=100)
+    employee_id: str = Field("", max_length=30)
+
+
+def told(db: Session) -> dict[str, dict]:
+    """{phone: {"name", "employee_id", "at"}}: what people not saved on the bot phone told the bot about
+    themselves (it asks them). Kept apart from wa_contacts, which the bot replaces every 30 minutes."""
+    row = db.get(AppSetting, TOLD_KEY)
+    return dict(row.value) if row and row.value else {}
+
+
+@router.post("/api/bot/identity")
+def save_identity(body: IdentityIn, db: Session = Depends(get_db), _=Depends(hr_or_device)):
+    phone = _digits(body.phone)
+    if not phone:
+        raise HTTPException(422, "phone required")
+    known = told(db)
+    old = known.get(phone) or {}
+    known[phone] = {"name": body.name.strip() or old.get("name") or "",
+                    "employee_id": body.employee_id.strip() or old.get("employee_id") or "",
+                    "at": datetime.now().isoformat(timespec="seconds")}
+    row = db.get(AppSetting, TOLD_KEY)
+    if row is None:
+        db.add(AppSetting(key=TOLD_KEY, value=known))
+    else:
+        row.value = known
+    db.commit()
+    return known[phone]
+
+
 @router.get("/api/bot/contacts")
 def list_contacts(db: Session = Depends(get_db), _=Depends(current_hr)):
     """The Saved contacts page: every number saved on the bot phone and everyone who chatted with the bot
@@ -157,6 +192,11 @@ def list_contacts(db: Session = Depends(get_db), _=Depends(current_hr)):
     for (p,) in db.query(ChatMessage.phone).filter(ChatMessage.direction == "in").distinct():
         if p:
             out.setdefault(p, {"phone": p, "name": "", "at": None, "saved": False, "chatted": False})["chatted"] = True
+    for p, v in told(db).items():          # name / employee ID the person sent the bot
+        r = out.setdefault(p, {"phone": p, "name": "", "at": None, "saved": False, "chatted": True})
+        r["told_name"], r["employee_id"] = v.get("name") or "", v.get("employee_id") or ""
+        if not r["name"]:
+            r["name"] = r["told_name"]
     return sorted(out.values(), key=lambda r: ((r["name"] or "~").lower(), r["phone"]))
 
 
