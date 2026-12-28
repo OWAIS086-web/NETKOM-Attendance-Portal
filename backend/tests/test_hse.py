@@ -15,7 +15,7 @@ import numpy as np
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from app import security
-from hse import api, engine, jobs, store, learn, wa
+from hse import api, engine, jobs, store, wa
 
 # A fake detector: two workers per photo; the first wears everything, the second has no helmet.
 def fake_analyze(img):
@@ -63,17 +63,41 @@ c.put(f"/api/hse/people/{p2}", json={"helmet": True, "safety_jacket": True, "blu
                                      "worker_id": None})
 assert c.get(f"/api/hse/photos/{r['id']}").json()["compliant"] is True
 assert c.get("/api/hse/dashboard").json()["today"]["compliant"] == 2
-assert learn.counts()["helmet"] == {"yes": 1, "no": 0}
 assert c.put(f"/api/hse/people/{p2}", json={"helmet": True, "safety_jacket": True, "blue_shirt": True,
                                             "safety_shoes": True, "worker_id": 99}).status_code == 422
-rv = c.get("/api/hse/review?source=all").json()
-assert rv["reviewed"] == 1 and rv["left"] == 1
+# checking the photo again keeps the review (and still the 2 workers)
+jobs.check_photo(r["id"])
+again = c.get(f"/api/hse/photos/{r['id']}").json()
+assert len(again["people"]) == 2 and again["people"][1]["reviewed"] and again["people"][1]["ppe"]["helmet"] is True
+assert again["people"][1]["detected"]["helmet"] is False
 
-# training photos are kept apart from the group photos
-pid = jobs.add_photo(b"train", "training", msg_id="train:x.jpg")
-assert c.get("/api/hse/photos").json()["total"] == 1 and c.get("/api/hse/photos?source=training").json()["total"] == 1
-assert c.get("/api/hse/dashboard").json()["today"]["photos"] == 1
-assert learn.train()["items"]["helmet"]["used"] is False                   # too few examples: detectors stay
+# present: the recognised worker, with the gear of their latest photo; CSV download
+pr = c.get("/api/hse/presence").json()
+assert pr["summary"]["present"] == 1 and pr["present"][0]["name"] == "Aamir S." and pr["present"][0]["compliant"]
+assert pr["unknown_faces"] == 0 and pr["absent"] == []
+from datetime import date
+csv = c.get(f"/api/hse/presence.csv?start={date.today()}&end={date.today()}").text
+assert "Aamir S." in csv and "All gear" in csv
+
+# test a photo: result now; with save=true it is kept and checked at once
+t = c.post("/api/hse/test", files={"file": ("t.jpg", b"x", "image/jpeg")}, data={"save": "true"}).json()
+assert t["status"] == "done" and len(t["people"]) == 2 and t["people"][0]["name"] == "Aamir S."
+
+# old training photos stay out of the pages
+jobs.add_photo(b"train", "training", msg_id="train:x.jpg")
+assert c.get("/api/hse/photos").json()["total"] == 2 and c.get("/api/hse/dashboard").json()["today"]["photos"] == 2
+
+# register: one face per photo; the same employee ID adds a face photo; edit
+engine.face_vectors = lambda img: [np.ones(128, np.float32)]
+import cv2
+ok, png = cv2.imencode(".png", np.zeros((20, 20, 3), np.uint8))
+r1 = c.post("/api/hse/workers", data={"name": "Bilal Khan", "employee_id": "555"}, files={"file": ("f.png", png.tobytes(), "image/png")}).json()
+r2 = c.post("/api/hse/workers", data={"name": "Bilal Khan", "employee_id": "555"}, files={"file": ("f.png", png.tobytes(), "image/png")}).json()
+assert r1["new"] and not r2["new"] and r2["id"] == r1["id"] and r2["samples"] == 2
+engine.face_vectors = lambda img: [np.ones(128, np.float32)] * 2
+assert c.post("/api/hse/workers", data={"name": "Two People"}, files={"file": ("f.png", png.tobytes(), "image/png")}).status_code == 422
+assert c.put(f"/api/hse/workers/{r1['id']}", json={"name": "Bilal A. Khan", "employee_id": "20023058796914"}).status_code == 409
+assert c.put(f"/api/hse/workers/{r1['id']}", json={"name": "Bilal A. Khan", "employee_id": "556"}).json()["ok"]
 
 # HSE WhatsApp: not linked here, the default group
 s = c.get("/api/hse/whatsapp").json()
@@ -88,15 +112,6 @@ assert str(store.DB_PATH).startswith(sys.argv[1])
 print("OK")
 '''
 
-CHAT = """12/1/26, 8:01 AM - +92 300 1111111: IMG-20261201-WA0001.jpg (file attached)
-12/1/26, 8:01 AM - +92 300 1111111: IMG-20261201-WA0002.jpg (file attached)
-12/1/26, 8:02 AM - +92 300 1111111: Ali Khan
-Sara Ahmed
-12/1/26, 8:05 AM - +971 50 2222222: IMG-20261201-WA0003.jpg (file attached)
-12/1/26, 8:06 AM - +92 300 1111111: good morning
-"""
-
-
 def _env(tmp_path):
     return {**os.environ, "DATA_DIR": str(tmp_path / "data"), "HSE_WORKER": "false", "PYTHONUTF8": "1",
             "PYTHONPATH": str(BACKEND)}
@@ -106,20 +121,6 @@ def test_hse_module_end_to_end(tmp_path):
     p = subprocess.run([sys.executable, "-c", CHILD, str(tmp_path / "data")], cwd=BACKEND, env=_env(tmp_path),
                        capture_output=True, text=True, timeout=300)
     assert p.returncode == 0 and p.stdout.strip().endswith("OK"), p.stderr[-3000:]
-
-
-def test_names_under_photos_from_the_chat_export(tmp_path):
-    chat = tmp_path / "chat.txt"
-    chat.write_text(CHAT, encoding="utf-8")
-    code = ("import sys, json\nfrom pathlib import Path\nfrom hse import jobs\n"
-            "print(json.dumps(jobs.chat_names(Path(sys.argv[1]))))")
-    p = subprocess.run([sys.executable, "-c", code, str(chat)], cwd=BACKEND, env=_env(tmp_path),
-                       capture_output=True, text=True, timeout=300)
-    import json
-    out = json.loads(p.stdout.strip().splitlines()[-1])
-    assert out["IMG-20261201-WA0001.jpg"]["names"] == "Ali Khan\nSara Ahmed"
-    assert out["IMG-20261201-WA0002.jpg"]["names"] == "Ali Khan\nSara Ahmed"
-    assert out["IMG-20261201-WA0003.jpg"]["names"] == ""          # another sender, no names after it
 
 
 def test_watcher_is_silent_and_reads_only_the_hse_group():
@@ -137,3 +138,35 @@ def test_watcher_is_silent_and_reads_only_the_hse_group():
     p = subprocess.run([str(bot_py), "-c", code], cwd=REPO, capture_output=True, text=True, timeout=120,
                        env={**os.environ, "PYTHONUTF8": "1", "HSE_DATA_DIR": str(REPO / "backend" / "data" / "hse" / "whatsapp")})
     assert p.returncode == 0 and p.stdout.strip() == "OK", p.stderr[-2000:]
+
+
+def test_blue_shirt_under_the_vest_counts_from_the_collar(tmp_path):
+    code = r"""
+import numpy as np
+from hse import engine
+img = np.zeros((300, 200, 3), np.uint8); img[:] = (40, 230, 200)          # hi-vis vest everywhere
+face = np.array([75, 40, 50, 60], np.float32)                               # x, y, w, h
+assert engine.collar_blue(img, face) < engine.COLLAR_MIN_BLUE
+img[105:125, 80:120] = (220, 160, 30)                                       # a blue collar under the chin
+assert engine.collar_blue(img, face) >= engine.COLLAR_MIN_BLUE
+img[105:125, 80:120] = (60, 25, 10)                                         # dark navy: not counted
+assert engine.collar_blue(img, face) < engine.COLLAR_MIN_BLUE
+print("OK")
+"""
+    p = subprocess.run([sys.executable, "-c", code], cwd=BACKEND, env=_env(tmp_path), capture_output=True, text=True,
+                       timeout=300)
+    assert p.returncode == 0 and p.stdout.strip().endswith("OK"), p.stderr[-2000:]
+
+
+def test_hse_shoes_rule(tmp_path):
+    code = r"""
+from hse.engine import hse_shoes
+assert hse_shoes(0.9, 0.0, False, 0.0)          # the detector sees shoes
+assert hse_shoes(0.0, 0.2, True, 0.8)           # feet in the photo, tan shoes on sand (skin-coloured): still shoes
+assert not hse_shoes(0.0, 0.0, False, 0.0)      # close-up, feet not in the photo
+assert not hse_shoes(0.0, 0.7, True, 0.0)       # the detector is sure: no shoes
+print("OK")
+"""
+    p = subprocess.run([sys.executable, "-c", code], cwd=BACKEND, env=_env(tmp_path), capture_output=True, text=True,
+                       timeout=300)
+    assert p.returncode == 0 and p.stdout.strip().endswith("OK"), p.stderr[-2000:]

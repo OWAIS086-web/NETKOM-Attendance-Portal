@@ -26,11 +26,11 @@ NAV.splice(NAV.length - 1, 0, { to: '/requests', label: 'Requests', short: 'Requ
 // HSE AI has its own menu: the attendance (Rehnuma) pages are not shown while you are in HSE, and the other way round.
 const HSE_NAV = [
   { to: '/hse/dashboard', label: 'HSE dashboard', short: 'Home', icon: NAV[0].icon },
+  { to: '/hse/present', label: 'Present today', short: 'Present', icon: 'M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Zm0 16H5V9h14v11Zm-8.5-2.5-3.5-3.5 1.4-1.4 2.1 2.1 4.6-4.6 1.4 1.4-6 6Z' },
   { to: '/hse/photos', label: 'Site photos', short: 'Photos', icon: 'M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2ZM8.5 13.5l2.5 3 3.5-4.5 4.5 6H5l3.5-4.5Z' },
-  { to: '/hse/review', label: 'Review & correct', short: 'Review', icon: 'M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2Z' },
-  { to: '/hse/workers', label: 'Workers (faces)', short: 'Workers', icon: NAV[2].icon },
-  { to: '/hse/training', label: 'Training', short: 'Train', tab: false, icon: 'M12 3 1 9l11 6 9-4.9V17h2V9L12 3ZM5 13.2v4L12 21l7-3.8v-4L12 17l-7-3.8Z' },
-  { to: '/hse/whatsapp', label: 'HSE WhatsApp', short: 'WhatsApp', icon: NAV[NAV.length - 1].icon },
+  { to: '/hse/test', label: 'Test a photo', short: 'Test', icon: NAV[1].icon },
+  { to: '/hse/register', label: 'Register workers', short: 'Register', icon: NAV[2].icon },
+  { to: '/hse/whatsapp', label: 'HSE WhatsApp', short: 'WhatsApp', tab: false, icon: NAV[NAV.length - 1].icon },
 ]
 const inHse = computed(() => route.path.startsWith('/hse'))
 const menu = computed(() => (inHse.value ? HSE_NAV : NAV))

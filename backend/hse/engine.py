@@ -1,7 +1,8 @@
 """Who is in an HSE photo and which PPE each worker wears.
 
 Faces: the same pretrained YuNet + SFace models as the portal, matched against HSE's own workers (hse.db).
-PPE: the portal's pretrained detectors without its learned corrections, then HSE's own learned checks (learn.py).
+PPE: the portal's pretrained detectors (without the portal's learned corrections), with HSE's own blue-shirt collar
+check and shoes rule.
 """
 from __future__ import annotations
 
@@ -13,11 +14,24 @@ import cv2
 import numpy as np
 
 from app.face_service import COSINE_THRESHOLD
+from app.ppe_service import NO_SHOES_STRONG, shoes_ok
 from app.pipeline import _body_from_face, _drop_duplicates, faces, ppe
 
-from . import learn, store
+from . import store
 
 MAX_SIDE = 1600
+# A blue shirt worn under the vest often shows only at the collar, right under the chin. Share of bright blue
+# pixels there that counts as a blue shirt (measured on HR's reviews: 0-1.6% without, 5-67% with).
+COLLAR_MIN_BLUE = 0.03
+
+
+def hse_shoes(shoes: float, no_shoes: float, feet_visible: bool, skin: float) -> bool:
+    """Safety shoes, as HR reviews them: the feet must be in the photo (a close-up without feet = "no"), and then
+    they count unless the detector is sure there are none. The portal's skin-colour fallback is not used: on sandy
+    sites tan / beige safety shoes and the sand look like skin (it wrongly failed 96 of 411 reviewed workers)."""
+    if shoes_ok(shoes, no_shoes):
+        return True
+    return feet_visible and no_shoes < NO_SHOES_STRONG
 _cache_lock = threading.Lock()
 _cache = {"ver": None, "M": np.zeros((0, 128), np.float32), "ids": np.zeros(0, np.int64)}
 
@@ -26,6 +40,11 @@ def load_image(path: Path):
     img = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError("not an image")
+    return fit(img)
+
+
+def fit(img):
+    """Same size as stored photos are checked at (the longest side at most MAX_SIDE)."""
     h, w = img.shape[:2]
     s = MAX_SIDE / max(h, w)
     if s < 1:
@@ -90,6 +109,19 @@ def parse_user_file(path: Path) -> tuple[str, str]:
     return m.group("name").replace("_", " ").strip(), m.group("id")
 
 
+def collar_blue(img, face) -> float:
+    """Share of bright blue just under the face (collar and top of the shirt). Navy and dark shadows don't count."""
+    fx, fy, fw, fh = [float(v) for v in face[:4]]
+    x1, x2 = int(max(0, fx - 0.25 * fw)), int(min(img.shape[1], fx + 1.25 * fw))
+    y1, y2 = int(max(0, fy + 1.05 * fh)), int(min(img.shape[0], fy + 1.9 * fh))
+    crop = img[y1:y2, x1:x2]
+    if crop.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    H, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    return float(((H >= 85) & (H <= 130) & (S >= 70) & (V >= 80)).mean())
+
+
 # ------------------------------------------------------------------ one photo
 def analyze(img) -> list[dict]:
     """[{box, face, worker_id, face_score, helmet, safety_jacket, blue_shirt, safety_shoes}] per worker."""
@@ -121,8 +153,10 @@ def analyze(img) -> list[dict]:
             people.append(_body_from_face(f, W, H))
             face_of[len(people) - 1] = fi
     heights = {pi: float(found[fi][3]) for pi, fi in face_of.items()}
-    checks = ppe.analyze(img, people, heights, learned=False)
-    learn.apply(img, people, checks)
+    checks = ppe.analyze(img, people, heights, learned=False, decide=hse_shoes)
+    for pi, fi in face_of.items():
+        if not checks[pi]["blue_shirt"] and collar_blue(img, found[fi]) >= COLLAR_MIN_BLUE:
+            checks[pi]["blue_shirt"] = True
     out = []
     for pi, (box, _) in enumerate(people):
         fi = face_of.get(pi)

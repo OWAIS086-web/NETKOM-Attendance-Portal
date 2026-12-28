@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from app.security import current_hr, hr_or_device
 
-from . import engine, jobs, learn, store, wa
+from . import engine, jobs, store, wa
 
 router = APIRouter(prefix="/api/hse", tags=["hse"])
 MAX_BYTES = 15 * 1024 * 1024
@@ -62,7 +62,8 @@ def dashboard(day: str | None = None, _=Depends(current_hr)):
                            "AND ?", (start.isoformat(), end.isoformat()))["n"]
         return {"photos": photos, "people": len(people), "compliant": ok, "not_compliant": len(people) - ok,
                 "rate": round(100 * ok / len(people)) if people else None, "missing": missing,
-                "known": sum(1 for p in people if p["worker_id"])}
+                "known": sum(1 for p in people if p["worker_id"]),
+                "present": len({p["worker_id"] for p in people if p["worker_id"]})}
     week = []
     for i in range(6, -1, -1):
         day_i = d - timedelta(days=i)
@@ -82,22 +83,20 @@ def dashboard(day: str | None = None, _=Depends(current_hr)):
 
 # ------------------------------------------------------------------ photos
 @router.get("/photos")
-def photos(day: str | None = None, source: str = "live", status: str | None = None, only: str | None = None,
+def photos(day: str | None = None, status: str | None = None, only: str | None = None, worker: int | None = None,
            page: int = 1, _=Depends(current_hr)):
-    """source: live (WhatsApp + uploads) | training | all. only: problems (someone not compliant)."""
-    where, args = [], []
-    if source == "live":
-        where.append("source != 'training'")
-    elif source == "training":
-        where.append("source = 'training'")
+    """Photos from the HSE group (and saved test photos), newest first. only=problems: someone is missing gear."""
+    where, args = ["source != 'training'"], []
     if day:
         where.append("date(taken_at) = ?")
         args.append(day)
     if status:
         where.append("status = ?")
         args.append(status)
-    sql = "SELECT * FROM photos" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY taken_at DESC, id DESC"
-    rows = store.q(sql, args)
+    if worker:
+        where.append("id IN (SELECT photo_id FROM people WHERE coalesce(l_worker_id, worker_id) = ?)")
+        args.append(worker)
+    rows = store.q("SELECT * FROM photos WHERE " + " AND ".join(where) + " ORDER BY taken_at DESC, id DESC", args)
     workers = _workers()
     items = [_photo(r, workers) for r in rows]
     if only == "problems":
@@ -184,7 +183,7 @@ def ingest_names(body: NamesIn, _=Depends(hr_or_device)):
     return {"updated": len(rows)}
 
 
-# ------------------------------------------------------------------ review (your corrections)
+# ------------------------------------------------------------------ correcting a result
 class LabelIn(BaseModel):
     helmet: bool
     safety_jacket: bool
@@ -192,24 +191,6 @@ class LabelIn(BaseModel):
     safety_shoes: bool
     worker_id: int | None = None
     not_a_person: bool = False
-
-
-@router.get("/review")
-def review(source: str = "all", todo: bool = True, _=Depends(current_hr)):
-    """Photos with people to review (not reviewed yet first)."""
-    where = ["ph.status = 'done'"]
-    if source == "training":
-        where.append("ph.source = 'training'")
-    elif source == "live":
-        where.append("ph.source != 'training'")
-    if todo:
-        where.append("EXISTS (SELECT 1 FROM people p WHERE p.photo_id = ph.id AND p.reviewed_at IS NULL)")
-    rows = store.q("SELECT ph.* FROM photos ph WHERE " + " AND ".join(where) + " ORDER BY ph.id LIMIT 40")
-    workers = _workers()
-    left = store.one("SELECT count(*) n FROM people p JOIN photos ph ON ph.id = p.photo_id WHERE ph.status='done' "
-                     "AND p.reviewed_at IS NULL")["n"]
-    done = store.one("SELECT count(*) n FROM people WHERE reviewed_at IS NOT NULL")["n"]
-    return {"items": [_photo(r, workers) for r in rows], "left": left, "reviewed": done}
 
 
 @router.put("/people/{person_id}")
@@ -232,12 +213,15 @@ def label(person_id: int, body: LabelIn, _=Depends(current_hr)):
 def workers(_=Depends(current_hr)):
     seen = {r["wid"]: r for r in store.q(
         "SELECT coalesce(l_worker_id, worker_id) wid, count(*) n, max(ph.taken_at) last FROM people p "
-        "JOIN photos ph ON ph.id = p.photo_id WHERE coalesce(l_worker_id, worker_id) IS NOT NULL GROUP BY wid")}
+        "JOIN photos ph ON ph.id = p.photo_id WHERE coalesce(l_worker_id, worker_id) IS NOT NULL "
+        "AND ph.source != 'training' GROUP BY wid")}
+    samples = {r["worker_id"]: r["n"] for r in store.q("SELECT worker_id, count(*) n FROM embeddings GROUP BY worker_id")}
     out = []
     for w in store.q("SELECT * FROM workers ORDER BY name"):
         s = seen.get(w["id"])
         out.append({"id": w["id"], "name": w["name"], "employee_id": w["employee_id"], "phone": w["phone"],
-                    "photos": s["n"] if s else 0, "last_seen": s["last"] if s else None})
+                    "samples": samples.get(w["id"], 0), "photos": s["n"] if s else 0,
+                    "last_seen": s["last"] if s else None})
     return {"items": out, "job": jobs.workers_job(), "user_data": str(jobs.USER_DATA),
             "user_data_files": len([p for p in jobs.USER_DATA.glob("*") if p.suffix.lower() in jobs.IMAGE_EXT])
             if jobs.USER_DATA.exists() else 0}
@@ -259,25 +243,53 @@ def import_workers(_=Depends(current_hr)):
     return jobs.workers_job()
 
 
+def _one_face(data: bytes):
+    import cv2
+    import numpy as np
+    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(400, "Not a valid image")
+    vecs = engine.face_vectors(img)
+    if not vecs:
+        raise HTTPException(422, "No face found. Use a clear, front-facing photo.")
+    if len(vecs) > 1:
+        raise HTTPException(422, f"{len(vecs)} faces found. Use a photo of one person only.")
+    return vecs[0]
+
+
 @router.post("/workers")
-async def add_worker(name: str = Form(..., max_length=100), employee_id: str = Form("", max_length=30),
-                     phone: str = Form("", max_length=20), file: UploadFile = File(...), _=Depends(current_hr)):
+async def add_worker(name: str = Form(..., min_length=2, max_length=100), employee_id: str = Form("", max_length=30),
+                     phone: str = Form("", max_length=20), worker_id: int | None = Form(None),
+                     file: UploadFile = File(...), _=Depends(current_hr)):
+    """Register a worker's face. The same employee ID (or worker_id) adds another face sample to that worker."""
     data = await file.read()
     if not data or len(data) > MAX_BYTES:
-        raise HTTPException(413, "photo too large or empty")
+        raise HTTPException(413, "Photo too large or empty")
+    vec = await run_in_threadpool(_one_face, data)
+    existing = (store.one("SELECT id FROM workers WHERE id=?", (worker_id,)) if worker_id else
+                store.one("SELECT id FROM workers WHERE employee_id=?", (employee_id.strip(),)) if employee_id.strip() else None)
+    wid = jobs.save_worker(name.strip(), employee_id.strip(), data, Path(file.filename or "x.jpg").suffix, vec,
+                           phone.strip(), add_sample=existing is not None, worker_id=existing["id"] if existing else None)
+    samples = store.one("SELECT count(*) n FROM embeddings WHERE worker_id=?", (wid,))["n"]
+    return {"id": wid, "name": name.strip(), "samples": samples, "new": existing is None}
 
-    def work():
-        import cv2
-        import numpy as np
-        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-        if img is None:
-            raise HTTPException(400, "not an image")
-        vecs = engine.face_vectors(img)
-        if not vecs:
-            raise HTTPException(422, "no face found in the photo")
-        return jobs.save_worker(name.strip(), employee_id.strip(), data, Path(file.filename or "x.jpg").suffix,
-                                vecs[0], phone.strip())
-    return {"id": await run_in_threadpool(work)}
+
+class WorkerIn(BaseModel):
+    name: str = Field(..., min_length=2, max_length=100)
+    employee_id: str = Field("", max_length=30)
+    phone: str = Field("", max_length=20)
+
+
+@router.put("/workers/{worker_id}")
+def edit_worker(worker_id: int, body: WorkerIn, _=Depends(current_hr)):
+    if not store.one("SELECT id FROM workers WHERE id=?", (worker_id,)):
+        raise HTTPException(404, "worker not found")
+    emp = body.employee_id.strip() or None
+    if emp and store.one("SELECT id FROM workers WHERE employee_id=? AND id != ?", (emp, worker_id)):
+        raise HTTPException(409, "Another worker has this employee ID")
+    store.run("UPDATE workers SET name=?, employee_id=?, phone=? WHERE id=?",
+              (body.name.strip(), emp, body.phone.strip(), worker_id))
+    return {"ok": True}
 
 
 @router.delete("/workers/{worker_id}")
@@ -292,35 +304,96 @@ def delete_worker(worker_id: int, _=Depends(current_hr)):
     return {"ok": True}
 
 
-# ------------------------------------------------------------------ training
-@router.get("/training")
-def training_status(_=Depends(current_hr)):
-    total = store.one("SELECT count(*) n FROM photos WHERE source='training'")["n"]
-    by = {r["status"]: r["n"] for r in store.q("SELECT status, count(*) n FROM photos WHERE source='training' "
-                                               "GROUP BY status")}
-    return {**learn.status(), "folder": str(jobs.TRAIN_DIR), "photos": total, "by_status": by,
-            "folder_files": len([p for p in jobs.TRAIN_DIR.glob("*") if p.suffix.lower() in jobs.IMAGE_EXT])
-            if jobs.TRAIN_DIR.exists() else 0}
+# ------------------------------------------------------------------ present (who was on site, with gear)
+def presence_rows(start: date, end: date) -> list[dict]:
+    """One row per recognised worker per day, from the group photos: first / last seen, and the gear in their latest
+    photo of the day (a worker is 'ok' when that photo shows all four items)."""
+    workers = _workers()
+    rows = store.q("SELECT p.*, ph.taken_at, ph.id photo FROM people p JOIN photos ph ON ph.id = p.photo_id "
+                   "WHERE ph.status = 'done' AND ph.source != 'training' AND p.not_a_person = 0 "
+                   "AND coalesce(p.l_worker_id, p.worker_id) IS NOT NULL AND date(ph.taken_at) BETWEEN ? AND ? "
+                   "ORDER BY ph.taken_at, ph.id", (start.isoformat(), end.isoformat()))
+    days: dict[tuple, dict] = {}
+    for r in rows:
+        p = _person(r, workers)
+        if not p["worker_id"] or p["worker_id"] not in workers:
+            continue
+        key = (r["taken_at"][:10], p["worker_id"])
+        d = days.setdefault(key, {"day": key[0], "worker_id": p["worker_id"], "name": p["name"],
+                                  "employee_id": p["employee_id"], "first_seen": r["taken_at"], "photos": 0})
+        d.update(last_seen=r["taken_at"], photo_id=r["photo"], ppe=p["ppe"], missing=p["missing"],
+                 compliant=p["compliant"])
+        d["photos"] += 1
+    return sorted(days.values(), key=lambda d: (d["day"], d["name"] or ""))
 
 
-@router.post("/training/import")
-def training_import(_=Depends(current_hr)):
-    return jobs.import_training()
+@router.get("/presence")
+def presence(day: str | None = None, _=Depends(current_hr)):
+    d = date.fromisoformat(day) if day else date.today()
+    present = presence_rows(d, d)
+    seen = {p["worker_id"] for p in present}
+    absent = [{"worker_id": w["id"], "name": w["name"], "employee_id": w["employee_id"]}
+              for w in store.q("SELECT id, name, employee_id FROM workers ORDER BY name") if w["id"] not in seen]
+    unknown = store.one("SELECT count(*) n FROM people p JOIN photos ph ON ph.id = p.photo_id WHERE ph.status='done' "
+                        "AND ph.source != 'training' AND p.not_a_person = 0 AND p.face IS NOT NULL "
+                        "AND coalesce(p.l_worker_id, p.worker_id) IS NULL AND date(ph.taken_at) = ?",
+                        (d.isoformat(),))["n"]
+    return {"day": d.isoformat(), "present": present, "absent": absent, "unknown_faces": unknown,
+            "summary": {"present": len(present), "compliant": sum(1 for p in present if p["compliant"]),
+                        "absent": len(absent), "workers": len(present) + len(absent)}}
 
 
-@router.post("/training/train")
-def training_train(_=Depends(current_hr)):
-    if not learn.start():
-        raise HTTPException(409, "training is already running")
-    return {"ok": True}
+@router.get("/presence.csv")
+def presence_csv(start: date, end: date, _=Depends(current_hr)):
+    import csv
+    import io
+    from fastapi.responses import Response
+    if (end - start).days > 366 or end < start:
+        raise HTTPException(422, "Choose a range of at most one year")
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Day", "Worker", "Employee ID", "First seen", "Last seen", "Photos",
+                *[store.ITEM_NAMES[k] for k in store.ITEMS], "All gear", "Missing"])
+    for r in presence_rows(start, end):
+        w.writerow([r["day"], r["name"], r["employee_id"] or "", r["first_seen"][11:16], r["last_seen"][11:16],
+                    r["photos"], *["Yes" if r["ppe"][k] else "No" for k in store.ITEMS],
+                    "Yes" if r["compliant"] else "No", ", ".join(r["missing"])])
+    return Response("\ufeff" + buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="hse-present-{start}-{end}.csv"'})
 
 
-@router.post("/training/recheck")
-def training_recheck(_=Depends(current_hr)):
-    """Check every photo again with the newest learned checks (reviews are kept)."""
-    store.run("UPDATE photos SET status='queued' WHERE status IN ('done', 'error')")
-    jobs._wake.set()
-    return {"ok": True}
+# ------------------------------------------------------------------ test a photo
+@router.post("/test")
+async def test_photo(file: UploadFile = File(...), save: bool = Form(False), _=Depends(current_hr)):
+    """Check a photo now and show the result (like a group photo). save=true also keeps it with the group photos,
+    so the workers in it are marked present."""
+    data = await file.read()
+    if not data or len(data) > MAX_BYTES:
+        raise HTTPException(413, "Photo too large or empty")
+
+    def work():
+        if save:
+            pid = jobs.add_photo(data, "upload", ext=Path(file.filename or "x.jpg").suffix, status="checking")
+            jobs.check_photo(pid)
+            return _photo(store.one("SELECT * FROM photos WHERE id=?", (pid,)), _workers())
+        import cv2
+        import numpy as np
+        raw = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if raw is None:
+            raise HTTPException(400, "Not a valid image")
+        img = engine.fit(raw)
+        workers = _workers()
+        people = []
+        for i, p in enumerate(engine.analyze(img)):
+            w = workers.get(p["worker_id"]) if p["worker_id"] else None
+            ppe = {k: p[k] for k in store.ITEMS}
+            people.append({"id": -(i + 1), "box": p["box"], "face": p["face"], "worker_id": p["worker_id"],
+                           "name": w["name"] if w else None, "employee_id": w["employee_id"] if w else None,
+                           "face_score": p["face_score"], "ppe": ppe, "compliant": all(ppe.values()),
+                           "missing": [store.ITEM_NAMES[k] for k, v in ppe.items() if not v]})
+        return {"id": None, "status": "done", "width": img.shape[1], "height": img.shape[0], "people": people,
+                "compliant": bool(people) and all(p["compliant"] for p in people)}
+    return await run_in_threadpool(work)
 
 
 # ------------------------------------------------------------------ HSE WhatsApp

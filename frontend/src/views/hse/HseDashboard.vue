@@ -25,6 +25,7 @@ const max = () => Math.max(1, ...(d.value?.week || []).map((w) => w.people))
     <p v-if="error" class="err">{{ error }}</p>
     <template v-if="d">
       <div class="tiles">
+        <router-link to="/hse/present" class="panel tile link"><small class="muted">Present (recognised)</small><b>{{ d.today.present }}</b></router-link>
         <div class="panel tile"><small class="muted">Photos</small><b>{{ d.today.photos }}</b></div>
         <div class="panel tile"><small class="muted">Workers checked</small><b>{{ d.today.people }}</b></div>
         <div class="panel tile"><small class="muted">All gear on</small><b class="ok">{{ d.today.compliant }}</b></div>
@@ -85,6 +86,7 @@ const max = () => Math.max(1, ...(d.value?.week || []).map((w) => w.people))
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
 .tile { display: flex; flex-direction: column; gap: 4px; margin: 0; }
 .tile b { font-size: 28px; }
+.tile.link { color: var(--text); } .tile.link:hover { border-color: #fbbf24; }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin-top: 16px; }
 .bar-row { display: grid; grid-template-columns: 120px 1fr 40px; gap: 10px; align-items: center; margin: 8px 0; }
 .bar { height: 10px; background: #071a1c; border-radius: 6px; overflow: hidden; }

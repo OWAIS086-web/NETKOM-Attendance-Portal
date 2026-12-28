@@ -30,6 +30,9 @@ GROUP = os.environ.get("HSE_GROUP", "UAE NETKOM HSE PROGRAM").strip()
 API = os.environ.get("HSE_API_URL", "http://127.0.0.1:8000").rstrip("/")
 KEY = os.environ.get("DEVICE_API_KEY", "")
 MAX_BYTES = 15 * 1024 * 1024
+SPOOL = DATA / "spool"            # photos the portal could not take yet (it was down): sent again later
+SPOOL.mkdir(exist_ok=True)
+RETRY_S = 60
 SEND_METHODS = ("send_message", "send_image", "send_video", "send_audio", "send_document", "send_sticker",
                 "send_contact", "send_location", "reply_message", "edit_message", "revoke_message",
                 "send_reaction", "send_chat_presence", "send_presence", "mark_read", "set_profile_name",
@@ -119,20 +122,46 @@ def main() -> None:
     def _logged_out(_c, _ev):
         write_status("logged_out")
 
+    def send(data: bytes, meta: dict) -> None:
+        r = api.post("/api/hse/ingest", files={"file": ("photo.jpg", data, "image/jpeg")}, data=meta)
+        r.raise_for_status()
+        log.info("photo %s sent to HSE AI (%s)", meta["msg_id"], r.json())
+
     def post_photo(ev, img, gname):
+        if int(img.fileLength or 0) > MAX_BYTES:
+            return
         try:
-            if int(img.fileLength or 0) > MAX_BYTES:
-                return
             data = client.download_any(ev.Message)
-            if not data:
-                return
-            r = api.post("/api/hse/ingest", files={"file": ("photo.jpg", data, "image/jpeg")},
-                         data={"msg_id": ev.Info.ID, "sender": sender_of(ev), "caption": img.caption or "",
-                               "group_name": gname, "taken_at": str(_ts(ev.Info.Timestamp))})
-            r.raise_for_status()
-            log.info("photo %s sent to HSE AI (%s)", ev.Info.ID, r.json())
         except Exception:   # noqa: BLE001
-            log.exception("could not send photo %s to the portal", ev.Info.ID)
+            log.exception("could not download photo %s", ev.Info.ID)
+            return
+        if not data:
+            return
+        meta = {"msg_id": ev.Info.ID, "sender": sender_of(ev), "caption": img.caption or "", "group_name": gname,
+                "taken_at": str(_ts(ev.Info.Timestamp))}
+        try:
+            send(data, meta)
+        except Exception:   # noqa: BLE001  portal down / restarting: keep it and send it later
+            log.warning("portal not reachable; photo %s kept to send later", ev.Info.ID)
+            safe = "".join(ch for ch in ev.Info.ID if ch.isalnum())[:64] or str(time.time_ns())
+            (SPOOL / f"{safe}.jpg").write_bytes(data)
+            (SPOOL / f"{safe}.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    def resend_loop():
+        while True:
+            time.sleep(RETRY_S)
+            for meta_file in sorted(SPOOL.glob("*.json")):
+                photo = meta_file.with_suffix(".jpg")
+                try:
+                    send(photo.read_bytes(), json.loads(meta_file.read_text(encoding="utf-8")))
+                except FileNotFoundError:
+                    meta_file.unlink(missing_ok=True)
+                except Exception:   # noqa: BLE001  still down: try again next round
+                    break
+                else:
+                    photo.unlink(missing_ok=True)
+                    meta_file.unlink(missing_ok=True)
+    threading.Thread(target=resend_loop, name="hse-resend", daemon=True).start()
 
     def post_names(ev, text):
         try:

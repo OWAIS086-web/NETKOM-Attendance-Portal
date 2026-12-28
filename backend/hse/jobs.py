@@ -1,15 +1,12 @@
-"""Background work of the HSE module: checking queued photos one at a time, importing the workers from
-user-data/ and the training photos from "train data for PPE/" (with the names written under them in the chat)."""
+"""Background work of the HSE module: checking queued photos one at a time and importing the workers from
+user-data/."""
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
 import os
-import re
-import shutil
 import threading
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -18,7 +15,6 @@ from . import engine, store
 log = logging.getLogger("netkom.hse.jobs")
 REPO = Path(__file__).resolve().parents[2]
 USER_DATA = Path(os.getenv("HSE_USER_DATA", REPO / "user-data"))
-TRAIN_DIR = Path(os.getenv("HSE_TRAIN_DIR", REPO / "train data for PPE"))
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 _wake = threading.Event()
 _stop = threading.Event()
@@ -27,8 +23,10 @@ _jobs = {"workers": {"running": False, "done": 0, "total": 0, "added": 0, "no_fa
 
 # ------------------------------------------------------------------ photo queue
 def add_photo(data: bytes, source: str, *, msg_id: str | None = None, sender: str = "", caption: str = "",
-              names: str = "", group_name: str = "", taken_at: str | None = None, ext: str = ".jpg") -> int | None:
-    """Store a photo and queue it for checking. None when this WhatsApp message was already received."""
+              names: str = "", group_name: str = "", taken_at: str | None = None, ext: str = ".jpg",
+              status: str = "queued") -> int | None:
+    """Store a photo and queue it for checking (status "checking": the caller checks it now). None when this
+    WhatsApp message was already received."""
     if msg_id and store.one("SELECT id FROM photos WHERE msg_id=?", (msg_id,)):
         return None
     digest = hashlib.sha256(data).hexdigest()[:20]
@@ -37,10 +35,11 @@ def add_photo(data: bytes, source: str, *, msg_id: str | None = None, sender: st
     if not path.exists():
         path.write_bytes(data)
     pid = store.run("INSERT INTO photos(source, file, msg_id, sender, caption, names, group_name, taken_at, "
-                    "received_at, status) VALUES(?,?,?,?,?,?,?,?,?, 'queued')",
+                    "received_at, status) VALUES(?,?,?,?,?,?,?,?,?,?)",
                     (source, name, msg_id, sender, caption, names or caption, group_name,
-                     taken_at or store.now(), store.now()))
-    _wake.set()
+                     taken_at or store.now(), store.now(), status))
+    if status == "queued":
+        _wake.set()
     return pid
 
 
@@ -48,18 +47,46 @@ def check_photo(photo_id: int) -> None:
     row = store.one("SELECT * FROM photos WHERE id=?", (photo_id,))
     img = engine.load_image(store.photo_path(row["file"]))
     people = engine.analyze(img)
-    store.run("DELETE FROM people WHERE photo_id=?", (photo_id,))
-    store.many("INSERT INTO people(photo_id, idx, box, face, worker_id, face_score, helmet, safety_jacket, "
-               "blue_shirt, safety_shoes) VALUES(?,?,?,?,?,?,?,?,?,?)",
-               [(photo_id, i, json.dumps(p["box"]), json.dumps(p["face"]) if p["face"] else None, p["worker_id"],
-                 p["face_score"], *(int(p[k]) for k in store.ITEMS)) for i, p in enumerate(people)])
+    # Checking again must keep HR's reviews: a reviewed worker keeps their row (and answers) when the new check
+    # finds them again (same place in the photo); only the detector's answers are updated.
+    old = [r for r in store.q("SELECT * FROM people WHERE photo_id=? AND reviewed_at IS NOT NULL", (photo_id,))]
+    keep: dict[int, int] = {}           # new person index -> reviewed row id
+    for i, p in sorted(enumerate(people), key=lambda ip: -_area(ip[1]["box"])):
+        best = max((r for r in old if r["id"] not in keep.values()),
+                   key=lambda r: _iou(p["box"], json.loads(r["box"])), default=None)
+        if best is not None and _iou(p["box"], json.loads(best["box"])) >= 0.5:
+            keep[i] = best["id"]
+    store.run("DELETE FROM people WHERE photo_id=? AND reviewed_at IS NULL", (photo_id,))
+    for i, p in enumerate(people):
+        vals = (i, json.dumps(p["box"]), json.dumps(p["face"]) if p["face"] else None, p["worker_id"], p["face_score"],
+                *(int(p[k]) for k in store.ITEMS))
+        if i in keep:
+            store.run("UPDATE people SET idx=?, box=?, face=?, worker_id=?, face_score=?, helmet=?, safety_jacket=?, "
+                      "blue_shirt=?, safety_shoes=? WHERE id=?", (*vals, keep[i]))
+        else:
+            store.run("INSERT INTO people(photo_id, idx, box, face, worker_id, face_score, helmet, safety_jacket, "
+                      "blue_shirt, safety_shoes) VALUES(?,?,?,?,?,?,?,?,?,?)", (photo_id, *vals))
+    # a reviewed worker the new check no longer finds stays too (at the end), so no review is ever lost
+    for n, r in enumerate(r for r in old if r["id"] not in keep.values()):
+        store.run("UPDATE people SET idx=? WHERE id=?", (len(people) + n, r["id"]))
     store.run("UPDATE photos SET status='done', error=NULL, width=?, height=? WHERE id=?",
               (img.shape[1], img.shape[0], photo_id))
 
 
+def _area(b) -> float:
+    return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+
+def _iou(a, b) -> float:
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = iw * ih
+    return inter / max(1e-9, _area(a) + _area(b) - inter)
+
+
 def _loop():
     while not _stop.is_set():
-        row = store.one("SELECT id FROM photos WHERE status='queued' ORDER BY source='training', id LIMIT 1")
+        row = store.one("SELECT id FROM photos WHERE status='queued' ORDER BY id LIMIT 1")
         if row is None:
             _wake.wait(30)
             _wake.clear()
@@ -122,15 +149,20 @@ def import_workers() -> bool:
     return True
 
 
-def save_worker(name: str, emp: str, photo: bytes, ext: str, vec, phone: str = "") -> int:
-    """Add or update a worker (matched by employee ID) with one face sample."""
-    row = store.one("SELECT id FROM workers WHERE employee_id=?", (emp,)) if emp else None
+def save_worker(name: str, emp: str, photo: bytes, ext: str, vec, phone: str = "", *, add_sample: bool = False,
+                worker_id: int | None = None) -> int:
+    """Add or update a worker (matched by worker_id, else employee ID). add_sample keeps their other face samples
+    (more photos = more reliable recognition); otherwise this photo replaces them."""
+    row = (store.one("SELECT id FROM workers WHERE id=?", (worker_id,)) if worker_id else
+           store.one("SELECT id FROM workers WHERE employee_id=?", (emp,)) if emp else None)
     fname = f"{emp or hashlib.sha256(photo).hexdigest()[:12]}{ext.lower()}"
     (store.WORKER_PHOTOS / fname).write_bytes(photo)
     if row:
         wid = row["id"]
-        store.run("UPDATE workers SET name=?, photo=? WHERE id=?", (name, fname, wid))
-        store.run("DELETE FROM embeddings WHERE worker_id=?", (wid,))
+        store.run("UPDATE workers SET name=?, photo=?, employee_id=coalesce(nullif(?, ''), employee_id), "
+                  "phone=coalesce(nullif(?, ''), phone) WHERE id=?", (name, fname, emp, phone, wid))
+        if not add_sample:
+            store.run("DELETE FROM embeddings WHERE worker_id=?", (wid,))
     else:
         wid = store.run("INSERT INTO workers(name, employee_id, phone, photo, created) VALUES(?,?,?,?,?)",
                         (name, emp or None, phone, fname, store.now()))
@@ -140,61 +172,3 @@ def save_worker(name: str, emp: str, photo: bytes, ext: str, vec, phone: str = "
 
 def workers_job() -> dict:
     return dict(_jobs["workers"])
-
-
-# ------------------------------------------------------------------ training photos
-_LINE = re.compile(r"^(\d{1,2}/\d{1,2}/\d{2,4}), (\d{1,2}:\d{2}\s?[AP]M) - ([^:]+): (.*)$")
-_ATTACHED = re.compile(r"(IMG-\d{8}-WA\d+\.\w+) \(file attached\)")
-
-
-def chat_names(chat_file: Path) -> dict[str, dict]:
-    """{image file: {"sender", "names", "when"}} from the exported group chat: the names written with or right
-    after the photos (same sender, until they post something else)."""
-    out: dict[str, dict] = {}
-    msgs = []
-    for line in chat_file.read_text(encoding="utf-8", errors="ignore").splitlines():
-        m = _LINE.match(line)
-        if m:
-            msgs.append({"when": f"{m.group(1)} {m.group(2)}", "sender": m.group(3).strip(), "text": m.group(4)})
-        elif msgs:
-            msgs[-1]["text"] += "\n" + line
-    pending: list[str] = []
-    last_sender = None
-    for msg in msgs:
-        imgs = _ATTACHED.findall(msg["text"])
-        rest = _ATTACHED.sub("", msg["text"]).strip()
-        if msg["sender"] != last_sender:
-            pending = []
-        for img in imgs:
-            out[img] = {"sender": msg["sender"], "names": "", "when": msg["when"]}
-            pending.append(img)
-        if rest and pending and "<Media omitted>" not in rest:
-            for img in pending:
-                out[img]["names"] = (out[img]["names"] + "\n" + rest).strip()
-            if not imgs:
-                pending = []
-        last_sender = msg["sender"]
-    return out
-
-
-def import_training() -> dict:
-    """Queue every photo in the training folder (once)."""
-    if not TRAIN_DIR.exists():
-        return {"added": 0, "skipped": 0, "error": f"folder not found: {TRAIN_DIR}"}
-    chat = next(iter(sorted(TRAIN_DIR.glob("*.txt"))), None)
-    info = chat_names(chat) if chat else {}
-    added = skipped = 0
-    for f in sorted(p for p in TRAIN_DIR.glob("*") if p.suffix.lower() in IMAGE_EXT):
-        meta = info.get(f.name, {})
-        if add_photo(f.read_bytes(), "training", msg_id=f"train:{f.name}", sender=meta.get("sender", ""),
-                     names=meta.get("names", ""), group_name="UAE NETKOM HSE PROGRAM",
-                     taken_at=_taken_from_name(f.name), ext=f.suffix) is None:
-            skipped += 1
-        else:
-            added += 1
-    return {"added": added, "skipped": skipped}
-
-
-def _taken_from_name(name: str) -> str | None:
-    m = re.search(r"IMG-(\d{4})(\d{2})(\d{2})", name)
-    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}T00:00:00" if m else None

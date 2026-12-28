@@ -8,7 +8,8 @@ import { ITEMS, when } from './hse'
 
 const route = useRoute()
 const router = useRouter()
-const f = ref({ day: '', source: 'live', only: '' })
+const f = ref({ day: '', only: '' })
+const fix = ref(null)      // person being corrected: { id, helmet, ... }
 const page = ref(1)
 const list = ref(null)
 const open = ref(null)
@@ -17,7 +18,7 @@ const error = ref('')
 const busy = ref(false)
 
 async function load() {
-  const q = new URLSearchParams({ source: f.value.source, page: page.value })
+  const q = new URLSearchParams({ page: page.value })
   if (f.value.day) q.set('day', f.value.day)
   if (f.value.only) q.set('only', f.value.only)
   try { list.value = await api.get(`/api/hse/photos?${q}`); error.value = '' } catch (e) { error.value = e.message }
@@ -46,9 +47,16 @@ async function upload(ev) {
       fd.append('file', file)
       await api.form('/api/hse/upload', fd)
     }
-    f.value.source = 'live'
     await load()
   } catch (e) { error.value = e.message } finally { busy.value = false }
+}
+function startFix(p) { fix.value = { id: p.id, ...p.ppe, worker_id: p.worker_id } }
+async function saveFix() {
+  try {
+    await api.put(`/api/hse/people/${fix.value.id}`, { helmet: fix.value.helmet, safety_jacket: fix.value.safety_jacket, blue_shirt: fix.value.blue_shirt, safety_shoes: fix.value.safety_shoes, worker_id: fix.value.worker_id || null })
+    fix.value = null
+    await show(open.value.id)
+  } catch (e) { error.value = e.message }
 }
 async function recheck() { await api.json(`/api/hse/photos/${open.value.id}/recheck`, {}); close(); load() }
 async function remove() {
@@ -63,7 +71,6 @@ const status = (p) => (p.status === 'done' ? (p.people.length ? (p.compliant ? [
   <div>
     <div class="panel">
       <div class="row">
-        <select v-model="f.source"><option value="live">From the group</option><option value="training">Training photos</option><option value="all">All</option></select>
         <input v-model="f.day" type="date" />
         <select v-model="f.only"><option value="">All photos</option><option value="problems">Only gear missing</option></select>
         <span class="grow" />
@@ -98,17 +105,23 @@ const status = (p) => (p.status === 'done' ? (p.people.length ? (p.compliant ? [
             <p v-if="open.names" class="muted names"><b>Written in the group:</b><br />{{ open.names }}</p>
             <p v-if="open.status !== 'done'" class="warn">{{ open.status === 'queued' ? 'Waiting to be checked…' : open.error }}</p>
             <table v-else>
-              <thead><tr><th>#</th><th>Worker</th><th v-for="[k, , ico] in ITEMS" :key="k" :title="k">{{ ico }}</th></tr></thead>
+              <thead><tr><th>#</th><th>Worker</th><th v-for="[k, , ico] in ITEMS" :key="k" :title="k">{{ ico }}</th><th /></tr></thead>
               <tbody>
                 <tr v-for="(p, i) in open.people" :key="p.id" :class="{ sel: sel === p.id }" @click="sel = p.id">
                   <td>{{ i + 1 }}</td>
-                  <td>{{ p.name || 'Unknown' }}<small v-if="p.reviewed" class="muted"> · reviewed</small></td>
-                  <td v-for="[k] in ITEMS" :key="k" :class="p.ppe[k] ? 'ok' : 'err'">{{ p.ppe[k] ? '✓' : '✗' }}</td>
+                  <td>{{ p.name || 'Unknown' }}<small v-if="p.reviewed" class="muted"> · corrected</small></td>
+                  <template v-if="fix?.id === p.id">
+                    <td v-for="[k] in ITEMS" :key="k"><input v-model="fix[k]" type="checkbox" @click.stop /></td>
+                  </template>
+                  <td v-for="[k] in ITEMS" v-else :key="k" :class="p.ppe[k] ? 'ok' : 'err'">{{ p.ppe[k] ? '✓' : '✗' }}</td>
+                  <td>
+                    <template v-if="fix?.id === p.id"><button class="tiny" @click.stop="saveFix">Save</button><button class="ghost tiny" @click.stop="fix = null">✕</button></template>
+                    <button v-else class="ghost tiny" title="Correct this result" @click.stop="startFix(p)">Fix</button>
+                  </td>
                 </tr>
               </tbody>
             </table>
             <div class="row act">
-              <router-link :to="`/hse/review?photo=${open.id}`"><button>Correct</button></router-link>
               <button class="ghost" @click="recheck">Check again</button>
               <button class="danger" @click="remove">Delete</button>
             </div>
@@ -135,4 +148,5 @@ const status = (p) => (p.status === 'done' ? (p.people.length ? (p.compliant ? [
 th { text-align: left; color: var(--muted); padding: 6px; } td { padding: 6px; border-top: 1px solid var(--line); cursor: pointer; }
 tr.sel td { background: rgba(251,191,36,.12); }
 .act { margin-top: 14px; }
+button.tiny { padding: 3px 8px; font-size: 12px; margin-right: 4px; }
 </style>
