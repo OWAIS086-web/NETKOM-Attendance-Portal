@@ -10,3 +10,6 @@ __pycache__/
 
 # employee photos used for bulk registration (personal data)
 user-data/
+
+# HSE AI training photos (real workers)
+train data for PPE/

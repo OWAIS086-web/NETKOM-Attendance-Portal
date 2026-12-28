@@ -28,6 +28,8 @@ from .worktime import record_scan
 from .security import (authenticate, create_token, current_hr, current_hr_any, hash_password, hr_or_device,
                        verify_password)
 
+from hse import api as hse_api, jobs as hse_jobs, wa as hse_wa  # noqa: E402
+
 log = logging.getLogger("netkom")
 
 
@@ -48,7 +50,11 @@ async def lifespan(_):
     whatsapp_ctl.autostart()
     alerts.start_monitor()
     missing.start_recorder()
+    hse_jobs.start()          # HSE AI (separate module, own database)
+    hse_wa.autostart()
     yield
+    hse_wa.shutdown()
+    hse_jobs.stop()
     missing.stop_recorder()
     alerts.stop_monitor()
     whatsapp_ctl.shutdown()
@@ -62,6 +68,7 @@ app.include_router(training.router)
 app.include_router(botapi.router)
 app.include_router(chats.router)
 app.include_router(missing.router)
+app.include_router(hse_api.router)
 from . import bulk_register  # noqa: E402  (registered before /api/register for clarity)
 app.include_router(bulk_register.router)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"],

@@ -8,7 +8,16 @@ const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/login', component: () => import('./views/Login.vue'), meta: { public: true } },
-    { path: '/', redirect: '/dashboard' },
+    { path: '/', redirect: '/choose' },
+    { path: '/choose', component: () => import('./views/Choose.vue'), meta: { bare: true } },
+    // HSE AI: a separate module with its own pages, menu and data
+    { path: '/hse', redirect: '/hse/dashboard' },
+    { path: '/hse/dashboard', component: () => import('./views/hse/HseDashboard.vue') },
+    { path: '/hse/photos', component: () => import('./views/hse/HsePhotos.vue') },
+    { path: '/hse/review', component: () => import('./views/hse/HseReview.vue') },
+    { path: '/hse/workers', component: () => import('./views/hse/HseWorkers.vue') },
+    { path: '/hse/training', component: () => import('./views/hse/HseTraining.vue') },
+    { path: '/hse/whatsapp', component: () => import('./views/hse/HseWhatsApp.vue') },
     { path: '/dashboard', component: () => import('./views/Dashboard.vue') },
     { path: '/detect', component: () => import('./views/Detect.vue') },
     { path: '/register', component: () => import('./views/Register.vue') },
@@ -21,12 +30,12 @@ const router = createRouter({
     { path: '/contacts', component: () => import('./views/Contacts.vue') },
     { path: '/ppe', component: () => import('./views/PPEReport.vue') },
     { path: '/settings', component: () => import('./views/Settings.vue') },
-    { path: '/:pathMatch(.*)*', redirect: '/dashboard' },
+    { path: '/:pathMatch(.*)*', redirect: '/choose' },
   ],
 })
 router.beforeEach((to) => {
   if (!to.meta.public && !auth.token) return '/login'
-  if (to.path === '/login' && auth.token) return '/dashboard'
+  if (to.path === '/login' && auth.token) return '/choose'
 })
 
 createApp(App).use(router).mount('#app')

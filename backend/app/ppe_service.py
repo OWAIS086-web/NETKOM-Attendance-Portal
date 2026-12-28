@@ -200,8 +200,9 @@ class PPEService:
         white = (S <= 80) & (V >= 120)    # white, also when tinted by orange/purple street light at night
         return float((coloured | white).mean()) >= 0.40
 
-    def analyze(self, img, people, face_heights=None):
-        """people: [(box, mask)] -> [{'helmet','safety_jacket','blue_shirt','safety_shoes'}]"""
+    def analyze(self, img, people, face_heights=None, learned=True):
+        """people: [(box, mask)] -> [{'helmet','safety_jacket','blue_shirt','safety_shoes'}].
+        learned=False: the detectors only, without the portal's learned corrections (the HSE module has its own)."""
         if not people:
             return []
         safety = self._dets(self.safety_model, img, multi_scale=True)
@@ -254,7 +255,8 @@ class PPEService:
                 "safety_jacket": bool(vest >= CONF and vest > novest),
                 "blue_shirt": bool(self.blue_shirt(img, box, mask, vests[i])),
             })
-        from . import training   # learned checks from HR corrections, when they beat the rules
-        training.apply(self, img, people, results)
+        if learned:
+            from . import training   # learned checks from HR corrections, when they beat the rules
+            training.apply(self, img, people, results)
         return results
 

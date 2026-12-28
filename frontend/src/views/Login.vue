@@ -27,7 +27,7 @@ async function submit() {
       return
     }
     setSession(r.token, r.username, remember.value)
-    router.push('/dashboard')
+    router.push('/choose')
   } catch (e) {
     error.value = e.message
   } finally {
@@ -52,7 +52,7 @@ async function changePassword() {
     const body = await res.json().catch(() => ({}))
     if (!res.ok) throw new Error(typeof body.detail === 'string' ? body.detail : 'Could not change the password')
     setSession(body.token, body.username, remember.value)
-    router.push('/dashboard')
+    router.push('/choose')
   } catch (e) {
     error.value = e.message
   } finally {

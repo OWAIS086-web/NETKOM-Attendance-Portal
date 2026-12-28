@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { auth, setSession } from './api'
 import ConfirmDialog from './components/ConfirmDialog.vue'
@@ -23,21 +23,37 @@ const NAV = [
 NAV.splice(NAV.length - 1, 0, { to: '/group', label: 'WhatsApp group', short: 'Group', icon: 'M16 11a3 3 0 1 0-3-3 3 3 0 0 0 3 3Zm-8 0a3 3 0 1 0-3-3 3 3 0 0 0 3 3Zm0 2c-2.3 0-7 1.2-7 3.5V19h14v-2.5C15 14.2 10.3 13 8 13Zm8 0c-.3 0-.6 0-1 .1a4.2 4.2 0 0 1 2 3.4V19h6v-2.5c0-2.3-4.7-3.5-7-3.5Z' })
 NAV.splice(NAV.length - 1, 0, { to: '/chats', label: 'Chats', short: 'Chats', icon: 'M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Zm-3 11H7v-2h10v2Zm0-4H7V7h10v2Z' })
 NAV.splice(NAV.length - 1, 0, { to: '/requests', label: 'Requests', short: 'Requests', tab: false, icon: 'M19 3h-4.2a3 3 0 0 0-5.6 0H5a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2Zm-7 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2Zm-2 15-4-4 1.4-1.4 2.6 2.6 6.6-6.6L18 10l-8 8Z' })
-const title = () => NAV.find((n) => route.path.startsWith(n.to))?.label || ''
+// HSE AI has its own menu: the attendance (Rehnuma) pages are not shown while you are in HSE, and the other way round.
+const HSE_NAV = [
+  { to: '/hse/dashboard', label: 'HSE dashboard', short: 'Home', icon: NAV[0].icon },
+  { to: '/hse/photos', label: 'Site photos', short: 'Photos', icon: 'M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2ZM8.5 13.5l2.5 3 3.5-4.5 4.5 6H5l3.5-4.5Z' },
+  { to: '/hse/review', label: 'Review & correct', short: 'Review', icon: 'M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2Z' },
+  { to: '/hse/workers', label: 'Workers (faces)', short: 'Workers', icon: NAV[2].icon },
+  { to: '/hse/training', label: 'Training', short: 'Train', tab: false, icon: 'M12 3 1 9l11 6 9-4.9V17h2V9L12 3ZM5 13.2v4L12 21l7-3.8v-4L12 17l-7-3.8Z' },
+  { to: '/hse/whatsapp', label: 'HSE WhatsApp', short: 'WhatsApp', icon: NAV[NAV.length - 1].icon },
+]
+const inHse = computed(() => route.path.startsWith('/hse'))
+const menu = computed(() => (inHse.value ? HSE_NAV : NAV))
+const title = () => menu.value.find((n) => route.path.startsWith(n.to))?.label || ''
 function logout() { setSession('', ''); router.push('/login') }
 </script>
 
 <template>
-  <div v-if="auth.token && route.path !== '/login'" class="app-shell">
+  <div v-if="auth.token && route.path !== '/login' && !route.meta.bare" class="app-shell" :class="{ hse: inHse }">
     <!-- Sidebar (desktop) / drawer (tablet & mobile) -->
     <aside class="app-side" :class="{ open: drawer }">
       <div class="app-brand">
-        <div class="app-mark"><span>N</span></div>
-        <div><b>NETKOM</b><small>Attendance Portal</small></div>
+        <div class="app-mark"><span>{{ inHse ? 'H' : 'N' }}</span></div>
+        <div v-if="inHse"><b>HSE AI</b><small>Safety gear check</small></div>
+        <div v-else><b>NETKOM</b><small>Rehnuma · Attendance</small></div>
       </div>
       <nav>
-        <router-link v-for="n in NAV" :key="n.to" :to="n.to">
+        <router-link v-for="n in menu" :key="n.to" :to="n.to">
           <svg viewBox="0 0 24 24"><path :d="n.icon" /></svg><span>{{ n.label }}</span>
+        </router-link>
+        <router-link to="/choose" class="app-switch">
+          <svg viewBox="0 0 24 24"><path d="M7 7h11l-3-3 1.4-1.4L21.8 8l-5.4 5.4L15 12l3-3H7V7Zm10 10H6l3 3-1.4 1.4L2.2 16l5.4-5.4L9 12l-3 3h11v2Z" /></svg>
+          <span>Switch to {{ inHse ? 'Rehnuma' : 'HSE AI' }}</span>
         </router-link>
       </nav>
       <div class="app-user">
@@ -64,7 +80,7 @@ function logout() { setSession('', ''); router.push('/login') }
 
     <!-- Bottom tabs (mobile) -->
     <nav class="app-tabs">
-      <router-link v-for="n in NAV.filter((x) => x.tab !== false)" :key="n.to" :to="n.to">
+      <router-link v-for="n in menu.filter((x) => x.tab !== false)" :key="n.to" :to="n.to">
         <svg viewBox="0 0 24 24"><path :d="n.icon" /></svg><span>{{ n.short }}</span>
       </router-link>
     </nav>
@@ -75,6 +91,8 @@ function logout() { setSession('', ''); router.push('/login') }
 
 <style>
 .app-shell { display: flex; min-height: 100vh; }
+.app-switch { margin-top: auto; border-top: 1px solid var(--line); border-radius: 0 !important; padding-top: 14px !important; }
+.app-shell.hse .app-mark { background: linear-gradient(135deg, #fbbf24, #f97316) !important; }
 .app-side { width: 250px; flex: none; position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 18px; padding: 20px 14px;
   background: linear-gradient(180deg, rgba(5,24,26,.97), rgba(3,14,15,.97)); border-right: 1px solid var(--line); z-index: 40; }
 .app-brand { display: flex; align-items: center; gap: 12px; padding: 0 6px 10px; border-bottom: 1px solid var(--line); }
