@@ -130,9 +130,10 @@ WORDS = {
     CHAT: {"wow": 3, "awesome": 3, "amazing": 3, "superb": 3, "excellent": 3, "mashallah": 3, "zabardast": 3,
            "kamaal": 3, "kamal": 2, "bohat": 0, "😂": 3, "🤣": 3, "😄": 2, "bye": 3, "byebye": 3, "gn": 2, "❤": 3, "❤️": 3, "😘": 3, "😍": 3, "lol": 2, "haha": 2, "hahaha": 2},
     THANKS: {"thankyou": 3, "thanku": 3, "thanx": 3, "thnx": 3, "thnks": 3, "thanks": 3, "tnx": 3, "ty": 2,
-             "shukran": 3, "jazakallah": 3, "jazakallahkhair": 3, "meharbani": 3, "mehrbani": 3, "thank": 2, "shukriya": 3, "shukria": 3, "thx": 3, "ok": 1, "okay": 1, "done": 1},
+             "thankx": 3, "shukran": 3, "jazakallah": 3, "jazakallahkhair": 3, "meharbani": 3, "mehrbani": 3, "thank": 2, "shukriya": 3, "shukria": 3, "thx": 3, "ok": 1, "okay": 1, "done": 1},
     FEELING: {"fine": 2, "good": 1, "theek": 2, "thik": 2, "alhamdulillah": 3, "great": 1, "well": 1},
-    GREETING: {"hi": 2, "hello": 2, "hey": 2, "salam": 2, "aoa": 2, "assalamualaikum": 2, "assalamoalaikum": 2,
+    GREETING: {"hi": 2, "hii": 2, "hiii": 2, "hy": 2, "hlo": 2, "helo": 2, "alaikum": 2, "alikum": 2, "alikom": 2,
+               "alekum": 2, "hello": 2, "hey": 2, "salam": 2, "aoa": 2, "assalamualaikum": 2, "assalamoalaikum": 2,
                "start": 1, "menu": 1},
     NO: {"no": 2, "nahi": 1, "nope": 2, "cancel": 3, "wrong": 1},
 }

@@ -24,6 +24,7 @@ class StateStore:
             CREATE TABLE IF NOT EXISTS app_sent(key TEXT PRIMARY KEY, ts REAL);
             CREATE TABLE IF NOT EXISTS wa_contacts(phone TEXT PRIMARY KEY, name TEXT, ts REAL);
             CREATE TABLE IF NOT EXISTS saved_contacts(phone TEXT PRIMARY KEY, name TEXT, ts REAL);
+            CREATE TABLE IF NOT EXISTS names(phone TEXT PRIMARY KEY, name TEXT, ts REAL);
             CREATE TABLE IF NOT EXISTS group_msgs(chat TEXT, id TEXT, ts REAL, from_me INTEGER,
                                                   PRIMARY KEY(chat, id));
             """
@@ -121,6 +122,16 @@ class StateStore:
             row = self._db.execute("SELECT ts FROM contacts WHERE phone=?", (phone,)).fetchone()
             if row is None or (row[0] or 0) < ts:
                 self._db.execute("INSERT OR REPLACE INTO contacts VALUES(?,?)", (phone, ts))
+
+    def set_name(self, phone: str, name: str) -> None:
+        """The name someone told the bot ("I am Adnan Aslam", "call me Sheryar"): used to address them."""
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO names VALUES(?,?,?)", (phone, name, time.time()))
+
+    def told_name(self, phone: str) -> str | None:
+        with self._lock:
+            row = self._db.execute("SELECT name FROM names WHERE phone=?", (phone,)).fetchone()
+        return row[0] if row else None
 
     def saved_contact(self, phone: str) -> str | None:
         """The name this number is saved under in the bot phone's contacts (None: not saved)."""

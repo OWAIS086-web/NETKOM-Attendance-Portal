@@ -35,7 +35,7 @@ from pathlib import Path
 from datetime import date, datetime
 from typing import Callable
 
-from . import app_reminders, commands, guide, intents, jokes, problems, strangers
+from . import app_reminders, commands, guide, intents, jokes, problems, strangers, understand
 
 from .chatlog import ChatLog
 from .api_client import ApiAuthError, ApiError, AttendanceApi, ImageRejected
@@ -167,7 +167,9 @@ PPE_NAMES = {"helmet": "helmet", "safety_jacket": "safety jacket", "blue_shirt":
 TURN_PATTERNS = {2: "LEFT ➜ RIGHT", 3: "LEFT ➜ RIGHT ➜ LEFT", 4: "LEFT ➜ RIGHT ➜ LEFT ➜ RIGHT"}
 
 _VERIFY_REPLIES = {
-    "no_face": "❌ No face detected. Please make sure your face is clear and well lit.",
+    "no_face": "❌ No face detected. Please make sure your face is clear and well lit.\n\n"
+               "_Was this a screenshot of a problem? Then tell me in a few words what is wrong, for example "
+               "*login not working*._",
     "multiple_faces": "❌ More than one registered person is in the picture. Only you, please.",
     "unknown_face": "❌ Your face was not recognized. Please try again in better light, or contact HR.",
     "mismatch": "❌ The face does not match the employee registered for this number. Attendance not recorded.",
@@ -409,7 +411,13 @@ class AttendanceHandler:
     # Free-form chat: understood with bot/intents.py; no keywords or menus are required.
     def _converse(self, msg: IncomingText, phone: str, employee) -> str:
         text = msg.text.strip()
-        first = (employee.name or "there").split()[0]
+        told = understand.introduced_name(text, employee.name or "")
+        if told and (not employee.name or understand.wants_rename(text)):
+            self.state.set_name(phone, told)               # "I am Adnan Aslam", "call me Sheryar"
+        name = self.state.told_name(phone)
+        first = next((w for w in (name or employee.name or "there").split()
+                      if w.lower().strip(".") not in ("md", "mohd", "engr", "eng", "dr", "mr", "syed")),
+                     (name or employee.name or "there").split()[0] if (name or employee.name) else "there")
         head = intents.normalise(text).split()[:1]
         if head and head[0] in ("remind", "reminder", "reminders"):
             return self._remind(msg, employee)
@@ -466,6 +474,9 @@ class AttendanceHandler:
                 return self._after_tips(msg, phone, employee, topic[5:], text)   # "still not working"
             else:
                 self.state.clear_convo(phone); topic = None
+        heard = self._understood(msg, phone, employee, first, text, intent, topic)
+        if heard:
+            return heard
         if topic == "problem" and intent not in (intents.LEAVE, intents.FORGOT_LOGIN, intents.APP_CHECKED_IN,
                                                  intents.NO, intents.THANKS, intents.GREETING):
             if problems.match(text) is None and not self._described(text):   # "2", "problem", "?"
@@ -513,7 +524,7 @@ class AttendanceHandler:
         if intent == intents.APP_CHECKED_IN:
             return self._app_checked_in(msg, employee)
         if intent == intents.FORGOT_LOGIN:
-            return self._forgot_login(msg, employee)
+            return self._login_help(msg, phone, employee, first, text)
         if intents.wants_checkout(text) and intent in (intents.ATTENDANCE, intents.TUTORIAL, None):
             return self._checkout_help(msg, phone, first, rules)
         if intent == intents.TUTORIAL:
@@ -549,7 +560,8 @@ class AttendanceHandler:
                 self._say(msg, self._joke(phone, f"😄 {first}, aaj itne hello? Lagta hai mood acha hai! "
                                                  "To phir ek joke suno:"))
                 return "hello_again"
-            salam = any(w in intents.normalise(text) for w in ("salam", "aoa", "assalam"))
+            salam = any(w in intents.normalise(text) for w in ("salam", "aoa", "assalam", "alaikum", "alikum",
+                                                               "alikom", "alekum"))
             hello = "Wa Alaikum Assalam" if salam else "Hello"
             text = (f"👋 {hello} *{first}*! I'm *{self.bot_name()}*, the AI assistant for {strangers.COMPANY} employees.\n"
                     "How are you doing today? 😊\n\nHow can I help you?\n\n" + intents.MENU)
@@ -568,6 +580,143 @@ class AttendanceHandler:
         self._say(msg, f"📲 Please check in on the *{self._app()}* app first.\n\n"   # attendance
                        "Problem with the app or phone? Then check in here instead:\n\n" + self._how(phone, rules))
         return "prompted"
+
+    # ------------------------------------------------------------------ what real employees write (understand.py)
+    LOGIN_TIPS = ("1️⃣ Check your internet (Wi-Fi or mobile data)\n"
+                  "2️⃣ Update the app from Play Store / App Store\n"
+                  "3️⃣ Type your username and password carefully (no extra spaces)\n"
+                  "4️⃣ Forgot the password? Tap *Forgot password* and use the OTP to set a new one\n"
+                  "5️⃣ Close the app fully, then open it again")
+
+    def _understood(self, msg, phone: str, employee, first: str, text: str, intent, topic) -> str | None:
+        """Answers for what employees really write; None: the normal intent handling goes on."""
+        login = understand.login_state(text)
+        if login == "done":
+            self.state.clear_convo(phone)
+            self._say(msg, f"🎉 Great, {first}! Glad your login works now. Please *check in* on *{self._app()}* "
+                           "now so today counts. 👍")
+            return "login_fixed"
+        if login == "trouble":
+            return self._login_help(msg, phone, employee, first, text)
+        if understand.anyone_there(text):
+            self._say(msg, f"👋 Yes {first}, I'm here! How can I help you?\n\n" + intents.MENU)
+            return "here"
+        if understand.pointing(text):
+            self._say(msg, f"👀 Thanks {first}. I can't read screenshots yet, so please tell me in a few words "
+                           "what is wrong (for example *login not working* or *location not working*), and I'll "
+                           "help you or pass it to HR.")
+            return "ask_describe"
+        hi_first = intents.normalise(text).split()[:1] in (["hi"], ["hello"], ["hey"], ["salam"], ["aoa"])
+        if topic == "login" and self._now() - (self.state.convo(phone, CONVO_MAX_AGE_S) or {"ts": 0})["ts"] \
+                < TIPS_FOLLOW_S and (intent in (None, intents.APP_PROBLEM, intents.NO, intents.TUTORIAL)
+                                 or intent == intents.GREETING and not hi_first) \
+                and not understand.only_a_name(text, employee.name or ""):
+            self._forward(employee, "Connect app login problem (more details)", text)   # "Kindly check kry"
+            self._say(msg, f"🙏 Thanks {first}, I've added this to your login problem for *HR*; they will check "
+                           f"your account and get back to you here.\n\n📲 Until then, mark your attendance right "
+                           f"here: {self._how_short(self.rules_for(employee))}")
+            return "login_more"
+        if understand.past_attendance(text):
+            self._forward(employee, "Attendance for a past day (missed / forgot)", text)
+            rules = self.rules_for(employee)
+            self._say(msg, f"📨 {first}, I can't mark a day that is already over, so I've sent this to *HR* to "
+                           "fix your attendance for that day. HR will get back to you here.\n\n"
+                           f"📲 For *today*, mark it right here: {self._how_short(rules)}")
+            return "past_day_forwarded"
+        if understand.hr_followup(text):
+            self._forward(employee, "Follow-up: still waiting for a reply on an HR request", text)
+            self._say(msg, f"📨 Sorry for the wait, {first}! I've passed your message to *HR* so they can check "
+                           "your request. They will reply to you here.")
+            return "hr_followup"
+        question = understand.hr_question(text)
+        if question in ("Expense / reimbursement", "Account change") and intent != intents.HR_GUIDE:
+            self._forward(employee, f"Question: {question}", text)
+            self._say(msg, f"📨 Good question, {first}! *HR* knows this best, so I've sent your question to them. "
+                           "They will reply to you here.")
+            return "hr_question"
+        if understand.not_on_leave(text) and topic != "leave":
+            self._say(msg, f"👍 Got it, {first}: you are *not* on leave. Please check in today: "
+                           + self._how_short(self.rules_for(employee)))
+            return "not_on_leave"
+        if understand.already_knows(text):
+            self._say(msg, f"👍 Great, {first}! Message me any time if you need help.")
+            return "thanks"
+        if intent is None and understand.id_or_number(text):
+            self._say(msg, f"👍 Thank you {first}, noted. How can I help you?\n\n" + intents.MENU)
+            return "noted_number"
+        if intent in (None, intents.CHAT) and understand.laugh(text):
+            self._say(msg, self._chat("laugh", first))
+            return "small_talk"
+        if intent in (None, intents.CHAT) and understand.praise(text):
+            self._say(msg, self._chat("praise", first))
+            return "small_talk"
+        if intent in (None, intents.GREETING, intents.NO, intents.THANKS) \
+                and understand.only_a_name(text, employee.name or ""):
+            told = self.state.told_name(phone)
+            if told and understand.wants_rename(text, strict=True):
+                self._say(msg, f"👍 Sure! I'll call you *{told.split()[0]}* from now on. How can I help you?\n\n"
+                          + intents.MENU)
+                return "renamed"
+            reply = (f"😊 Nice to meet you, *{first}*! 👋 I'm *{self.bot_name()}*, the AI assistant for "
+                     f"{strangers.COMPANY} employees.\n\nHow can I help you?\n\n" + intents.MENU)
+            if not self._send_logo(msg, reply):
+                self._say(msg, reply)
+            return "introduced"
+        if (understand.mark_for_me(text) or understand.attendance_failing(text)) \
+                and intent in (None, intents.ATTENDANCE, intents.APP_PROBLEM) and not problems.match(text):
+            state = self._attendance_state(phone)
+            if state in ("present", "checked_in"):
+                return None                               # the normal answer: already present
+            rules = self.rules_for(employee)
+            self._say(msg, f"🙏 No problem, {first}! You can mark your attendance *right here* on WhatsApp:\n\n"
+                           + self._how(phone, rules)
+                           + f"\n\nIf the *{self._app()}* app shows an error, tell me in a few words (for example "
+                             "*login not working* or *location not working*) and I'll help you fix it.")
+            return "mark_here"
+        return None
+
+    def _forward(self, employee, what: str, text: str) -> None:
+        """Put it on the portal's Requests page and send it to HR on WhatsApp."""
+        try:
+            if employee.person_id:
+                self.api.request_help(employee.person_id, "problem", f"[{what}] {text}"[:300])
+            else:
+                self.api.guest_request(employee.phone, employee.name or "", "problem", f"[{what}] {text}"[:300])
+        except Exception as exc:   # noqa: BLE001  (HR still gets the WhatsApp message and sees the chat)
+            log.warning("could not save the request from %s: %s", mask_phone(employee.phone), str(exc)[:120])
+        self._to_hr(employee, what, text)
+
+    def _login_help(self, msg, phone: str, employee, first: str, text: str) -> str:
+        """Can't log in to the Connect app: fix steps, the problem to HR, and check in here meanwhile."""
+        rules = self.rules_for(employee)
+        note = None if text in intents.CHOICES else text
+        self.state.set_convo(phone, "login")
+        here = f"\n\n📲 Until it works, mark your attendance right here: {self._how_short(rules)}"
+        tips = f"🔐 Sorry {first}, let's fix your *{self._app()}* login. Please try this:\n{self.LOGIN_TIPS}\n\n"
+        if not employee.person_id:
+            try:
+                self.api.guest_request(employee.phone, employee.name or "", "login", note)
+            except Exception as exc:   # noqa: BLE001
+                log.warning("could not save the request from %s: %s", mask_phone(employee.phone), str(exc)[:120])
+            self._to_hr(employee, "Connect app login problem (not registered in the portal)", note)
+            self._say(msg, tips + "📨 I've also sent your login problem to *HR* so they can check your account. "
+                                  "They will get back to you here." + here)
+            return "noted_for_hr"
+        try:
+            res = self.api.request_help(employee.person_id, "login", note[:300] if note else None)
+        except ApiError:
+            self._say(msg, tips.rstrip() + "\n\n⚠️ I could not reach HR right now. Please try again shortly."
+                      + here)
+            return "api_error"
+        if res.get("already"):
+            self._say(msg, tips + "🔐 Your login request is already with the *HR Manager*. "
+                                  "I will message you as soon as it is approved." + here)
+            return "login_pending"
+        log.info("login recovery request from employee %s", employee.person_id)
+        self._to_hr(employee, "Connect app login problem", note)
+        self._say(msg, tips + "📨 I've also sent your login request to the *HR Manager* for approval; "
+                              "I will message you here when it is approved." + here)
+        return "login_requested"
 
     def _checkout_help(self, msg, phone: str, first: str, rules: dict) -> str:
         """ "I want checkout": what ConnectsPlus shows now, then how to check out (only when the duty is over)."""
@@ -1013,6 +1162,34 @@ class AttendanceHandler:
                   + commands.REMIND_HELP)
         return "remind_saved" if cmd is not None else "remind_shown"
 
+    @staticmethod
+    def _problem_caption(cap: str) -> bool:
+        """The words with a photo describe a problem ("ye login NAHI ho Rahi hai"): it is a screenshot."""
+        return bool(understand.login_state(cap) == "trouble" or understand.attendance_failing(cap)
+                    or understand.hr_followup(cap) or understand.hr_question(cap)
+                    or intents.classify(cap) in (intents.APP_PROBLEM, intents.FORGOT_LOGIN, intents.LEAVE)
+                    or problems.match(cap))
+
+    def _caption_text(self, msg: IncomingImage, phone: str, cap: str) -> str:
+        """Answer the words that came with a screenshot, like a text message."""
+        self.employees.reload_if_changed()
+        employee = self.employees.lookup(phone) if phone else None
+        if employee is None:
+            if not (self.cfg.reply_to_unauthorized and phone):
+                self.state.touch(phone)
+                return "unauthorized"
+            employee = self._guest(phone)
+        self.state.touch(phone)
+        if not self._text_allowed(phone):
+            self._wait_note(msg, phone)
+            return "rate_limited"
+        self._safe(msg.read)
+        text_msg = IncomingText(msg.msg_id, phone, cap, False, False, msg.reply, msg.read, msg.typing, None,
+                                msg.timestamp, msg.send_sticker)
+        status = self._converse(text_msg, phone, employee)
+        self._sticker(msg, self._sticker_group(status, cap))
+        return status
+
     def _not_employee(self, msg, phone: str) -> None:
         """A number that is not on the employee list: answer what they asked (strangers.py), every message,
         within the per-number reply limit (MAX_TEXT_REPLIES_PER_HOUR)."""
@@ -1098,6 +1275,10 @@ class AttendanceHandler:
             self.state.finish_message(msg.msg_id, phone, "old")
             return "old"
         try:
+            cap = (msg.caption or "").strip()
+            if cap and not msg.is_video and self._problem_caption(cap):
+                status = self._caption_text(msg, phone, cap)   # a screenshot of a problem, not a selfie
+                return status
             status = self._process(msg, phone)
             self._sticker(msg, STATUS_STICKER.get(status) if status in ("marked", "checked_out", "registered")
                           else None)
@@ -1235,7 +1416,9 @@ class AttendanceHandler:
             out = self.api.self_register(phone, data, kind)
         except ImageRejected as exc:
             if exc.status == 422:
-                self._say(msg, "🙂 I could not see one clear face in that photo.\n\n" + selfie)
+                self._say(msg, "🙂 I could not see one clear face in that photo.\n\n" + selfie
+                          + "\n\n_Was it a screenshot of a problem? Then tell me in a few words what is wrong, "
+                            "for example *login not working*._")
                 return "register_no_face"
             return None
         except ApiError:

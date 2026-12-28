@@ -419,7 +419,7 @@ def test_hr_requests_go_to_bilal_and_feedback_to_awais(handler, cfg):
     handler.direct_send = lambda phone, text: out.append((phone, text))
     say = lambda t: handler.handle_text(text_msg(handler, t))  # noqa: E731
     assert say("4") == "login_requested"                              # forgot login -> HR
-    assert out[-1][0] == "971565014979" and "Login recovery" in out[-1][1] and "+923001234567" in out[-1][1]
+    assert out[-1][0] == "971565014979" and "login problem" in out[-1][1] and "+923001234567" in out[-1][1]
     say("I am on leave tomorrow")
     assert out[-1][0] == "971565014979" and "Leave request" in out[-1][1]
     object.__setattr__(cfg, "reply_to_unauthorized", True)            # a number not in the portal: also to HR
@@ -430,3 +430,41 @@ def test_hr_requests_go_to_bilal_and_feedback_to_awais(handler, cfg):
     assert say("the bot is useless sometimes, please add dark mode") == "feedback_sent"   # not a complaint reply
     assert out[-1][0] == "923139255180" and "dark mode" in out[-1][1] and "Ali" in out[-1][1]
     assert say("my suggestion: add a holiday calendar") == "feedback_sent"            # feedback in one go
+
+
+def test_real_messages_login_names_and_more(handler, cfg, backend):
+    """Messages employees really sent: each gets a useful answer (learned from the chat log)."""
+    object.__setattr__(cfg, "reply_to_unauthorized", True)
+    out = []
+    handler.direct_send = lambda phone, text: out.append((phone, text))
+    handler.connects = None
+    g = "971500000001"                                                  # a number not in the portal
+    say = lambda t, p=g: handler.handle_text(text_msg(handler, t, phone=p))  # noqa: E731
+    assert say("Manohar kumar gupta") == "introduced" and "Nice to meet you, *Manohar*" in handler.replies[-1]
+    assert say("Hi") == "greeted" and "*Manohar*" in handler.replies[-1]          # remembered
+    assert say("Sir mera connect log in nhi ho raha") == "noted_for_hr"
+    assert "Forgot password" in handler.replies[-1] and "right here" in handler.replies[-1]
+    assert out[-1][0] == "971565014979" and "login" in out[-1][1].lower()
+    assert say("Kindly check kry") == "login_more"
+    assert say("Login done ✅") == "login_fixed"
+    assert say("Yesterday I am forgot mark attandance") == "past_day_forwarded" and "Attendance for a past day" in out[-1][1]
+    assert say("I already submitted request but still not responce") == "hr_followup"
+    assert say("I need to upload gas bill in connect expense reimbursement which catagory") == "hr_question"
+    assert say("Anyone there") == "here" and say("????") == "here"
+    assert say("👆") == "ask_describe"
+    assert say("I am not on leave") == "not_on_leave"
+    assert say("Thanks I know how to mark attendance if any issue then will ask you") == "thanks"
+    assert say("Employee id: 20001029411523") == "noted_number"
+    assert say("Kyaa baat hai👍") == "small_talk"
+    assert say("Salam sir attendance nahi lag rahi ha meri chek kro please") == "mark_here"
+    assert say("Aslam o Alaikum", "971500000002") == "greeted" and "Wa Alaikum Assalam" in handler.replies[-1]
+    assert say("change my name to Sheryar", "971500000003") == "renamed" and "*Sheryar*" in handler.replies[-1]
+    assert say("4") == "noted_for_hr"                                   # menu 4 still works
+    assert say("I can't remember my login details", "923001234567") == "login_requested"   # registered employee
+
+
+def test_screenshot_with_problem_words_is_answered_not_face_checked(handler, backend):
+    from tests.conftest import make_msg
+    handler.direct_send = lambda phone, text: None
+    st = handler.handle(make_msg(handler, caption="Aslam alikom bhai ye login NAHI ho Rahi hai"))
+    assert st == "login_requested" and "login" in handler.replies[-1] and not backend.mark_fields
