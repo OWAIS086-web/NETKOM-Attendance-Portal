@@ -1,4 +1,4 @@
-"""Attendance, payroll and PPE reports (JSON for the portal, CSV and Excel for download)."""
+"""Attendance and payroll reports (JSON for the portal, CSV and Excel for download)."""
 import io
 from datetime import date, timedelta
 
@@ -8,9 +8,6 @@ from sqlalchemy.orm import Session
 from .db import Attendance, Leave, Person
 from .worktime import worked_min
 
-from .rules import PPE_ITEMS as PPE_KEYS   # old records may still hold gloves/glasses: ignored
-PPE_LABELS = {"helmet": "Helmet", "safety_jacket": "Safety jacket", "blue_shirt": "Blue shirt",
-              "safety_shoes": "Safety shoes", "safety_gloves": "Safety gloves", "safety_glasses": "Safety glasses"}
 
 
 def _check_range(start: date, end: date):
@@ -81,34 +78,6 @@ def build_report(db: Session, start: date, end: date, ids=None) -> dict:
     return {"start": start.isoformat(), "end": end.isoformat(), "days": len(days), "people": out}
 
 
-def ppe_report(db: Session, start: date, end: date) -> dict:
-    """PPE at check-in: compliance per day, and every person who was missing something."""
-    _check_range(start, end)
-    q = (db.query(Attendance, Person).join(Person, Person.id == Attendance.person_id)
-         .filter(Attendance.day >= start, Attendance.day <= end).order_by(Attendance.day, Person.name))
-    by_day: dict[str, dict] = {}
-    violations = []
-    totals = {"checked": 0, "compliant": 0, **{k: 0 for k in PPE_KEYS}}
-    for a, p in q:
-        if not a.ppe:
-            continue   # manual entries have no photo to check
-        key = a.day.isoformat()
-        row = by_day.setdefault(key, {"day": key, "checked": 0, "compliant": 0, **{k: 0 for k in PPE_KEYS}})
-        missing = [k for k in PPE_KEYS if k in a.ppe and not a.ppe[k]]
-        for agg in (row, totals):
-            agg["checked"] += 1
-            agg["compliant"] += 0 if missing else 1
-            for k in missing:
-                agg[k] += 1
-        if missing:
-            violations.append({"day": key, "person_id": p.id, "name": p.name,
-                               "employee_code": p.employee_code, "missing": missing,
-                               "check_in": a.check_in.isoformat(timespec="seconds")})
-    return {"start": start.isoformat(), "end": end.isoformat(), "totals": totals,
-            "by_day": sorted(by_day.values(), key=lambda r: r["day"]), "violations": violations}
-
-
-# ------------------------------------------------------------------ downloads
 def _hours(minutes) -> float:
     return round((minutes or 0) / 60, 2)
 
@@ -125,14 +94,11 @@ def payroll_rows(rep: dict):
 
 
 def daily_rows(rep: dict):
-    yield ["Date", "Employee code", "Name", "Check-in", "Check-out", "Hours worked", "Source", "Liveness",
-           *[PPE_LABELS[k] for k in PPE_KEYS]]
+    yield ["Date", "Employee code", "Name", "Check-in", "Check-out", "Hours worked", "Source", "Liveness"]
     for p in rep["people"]:
         for r in p["records"]:
-            ppe = r["ppe"] or {}
             yield [r["day"], p["employee_code"] or "", p["name"], _time(r["check_in"]), _time(r["check_out"]),
-                   _hours(r["worked_min"]) if r["worked_min"] is not None else "", r["source"], r["liveness"] or "",
-                   *[("Yes" if ppe[k] else "No") if k in ppe else "" for k in PPE_KEYS]]
+                   _hours(r["worked_min"]) if r["worked_min"] is not None else "", r["source"], r["liveness"] or ""]
 
 
 def xlsx(sheets: list[tuple[str, list[list]]]) -> bytes:
@@ -160,18 +126,5 @@ def xlsx(sheets: list[tuple[str, list[list]]]) -> bytes:
     return buf.getvalue()
 
 
-def payroll_xlsx(rep: dict, ppe: dict) -> bytes:
-    violations = [["Date", "Employee code", "Name", "Check-in", "Missing"]] + [
-        [v["day"], v["employee_code"] or "", v["name"], _time(v["check_in"]),
-         ", ".join(PPE_LABELS[k] for k in v["missing"])] for v in ppe["violations"]]
-    return xlsx([("Payroll summary", list(payroll_rows(rep))), ("Daily log", list(daily_rows(rep))),
-                 ("PPE missing", violations)])
-
-
-def ppe_xlsx(ppe: dict) -> bytes:
-    by_day = [["Date", "Checked", "Compliant", *[f"No {PPE_LABELS[k].lower()}" for k in PPE_KEYS]]] + [
-        [r["day"], r["checked"], r["compliant"], *[r[k] for k in PPE_KEYS]] for r in ppe["by_day"]]
-    violations = [["Date", "Employee code", "Name", "Check-in", "Missing"]] + [
-        [v["day"], v["employee_code"] or "", v["name"], _time(v["check_in"]),
-         ", ".join(PPE_LABELS[k] for k in v["missing"])] for v in ppe["violations"]]
-    return xlsx([("By day", by_day), ("Who was missing PPE", violations)])
+def payroll_xlsx(rep: dict) -> bytes:
+    return xlsx([("Payroll summary", list(payroll_rows(rep))), ("Daily log", list(daily_rows(rep)))])

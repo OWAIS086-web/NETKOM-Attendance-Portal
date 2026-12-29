@@ -70,11 +70,5 @@ export async function download(url, filename) {
 }
 
 export const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
-export const PPE_ITEMS = [
-  { key: 'helmet', label: 'Helmet' },
-  { key: 'safety_jacket', label: 'Safety jacket' },
-  { key: 'blue_shirt', label: 'Blue shirt' },
-  { key: 'safety_shoes', label: 'Safety shoes' },
-]
 export const PROOFS = { video: 'Video selfie (head turn)', photo: 'Photo (crew photo allowed)' }
 export const hm = (min) => (min == null ? '' : `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, '0')}m`)

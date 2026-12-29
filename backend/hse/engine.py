@@ -123,6 +123,33 @@ def collar_blue(img, face) -> float:
 
 
 # ------------------------------------------------------------------ one photo
+PART_INSIDE = 0.5      # a body without a face that lies this much inside another person's box is part of that person
+PART_HEIGHT = 0.55     # ... or shorter than this share of a typical person in the photo: not a whole person
+
+
+def complete_people(people, face_of, H):
+    """Keep only whole people. A body with a face is always kept. A body without a face (someone turned away) is kept
+    only when it is about as tall as the people in the photo and not inside someone else's box: a harness tag, a bag,
+    an arm or half a body at the edge are not counted as workers."""
+    def inside(a, b):           # share of a's area that lies inside b
+        ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+        iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+        return ix * iy / max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+    tall = sorted(people[pi][0][3] - people[pi][0][1] for pi in face_of)
+    ref = tall[len(tall) // 2] if tall else 0.45 * H          # a typical person's height in this photo
+    keep = []
+    for pi, (box, _) in enumerate(people):
+        if pi not in face_of:
+            if box[3] - box[1] < PART_HEIGHT * ref:
+                continue
+            if any(inside(box, people[q][0]) >= PART_INSIDE for q in range(len(people)) if q != pi
+                   and (q in face_of or (people[q][0][3] - people[q][0][1]) > (box[3] - box[1]))):
+                continue
+        keep.append(pi)
+    new = {old: i for i, old in enumerate(keep)}
+    return [people[i] for i in keep], {new[p]: f for p, f in face_of.items()}
+
+
 def analyze(img) -> list[dict]:
     """[{box, face, worker_id, face_score, helmet, safety_jacket, blue_shirt, safety_shoes}] per worker."""
     H, W = img.shape[:2]
@@ -147,6 +174,7 @@ def analyze(img) -> list[dict]:
         box, mask = people[pi]
         people[pi] = ([min(box[0], fx), max(0.0, min(box[1], fy - 0.25 * fh)), max(box[2], fx + fw), box[3]], mask)
     people, face_of = _drop_duplicates(people, face_of)
+    people, face_of = complete_people(people, face_of, H)
     body_of = {fi: pi for pi, fi in face_of.items()}
     for fi, f in enumerate(found):
         if fi not in body_of:

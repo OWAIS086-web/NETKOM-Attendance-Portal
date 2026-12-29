@@ -17,11 +17,10 @@ const present = computed(() => (sc.value ? sc.value.present.length : d.value?.pr
 const absent = computed(() => (sc.value ? sc.value.absent.length : d.value?.absent_today || 0))
 const days = computed(() => (sc.value ? d.value.saved_last_7_days : d.value?.last_7_days || []))
 const rate = computed(() => (staff.value ? Math.round((100 * present.value) / staff.value) : 0))
-const ppeRate = computed(() => (d.value?.present_today ? Math.round((100 * d.value.ppe_compliant_today) / d.value.present_today) : 0))
+const outRate = computed(() => (d.value?.present_today ? Math.round((100 * d.value.checked_out_today) / d.value.present_today) : 0))
 const maxDay = computed(() => Math.max(1, ...days.value.map((x) => x.count || 0)))
 const greeting = (() => { const h = new Date().getHours(); return h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening' })()
 const CIRC = 2 * Math.PI * 42
-const ppeOk = (p) => p && Object.values(p).every(Boolean)
 </script>
 
 <template>
@@ -29,7 +28,7 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
     <div>
       <p class="muted eyebrow">{{ new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) }}</p>
       <h1>{{ greeting }}, {{ auth.username }}</h1>
-      <p class="muted">Here is today's attendance and safety overview for NETKOM.</p>
+      <p class="muted">Here is today's attendance overview for NETKOM.</p>
     </div>
     <div class="actions">
       <router-link to="/detect"><button>Scan &amp; mark attendance</button></router-link>
@@ -46,7 +45,7 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
         <span class="muted">{{ rate }}% {{ sc ? 'checked in on ConnectsPlus' : 'of staff' }}</span></div>
       <div class="stat panel" style="--i: 2"><small>Absent today</small><b class="err">{{ absent }}</b>
         <span class="muted">{{ sc ? 'not checked in on ConnectsPlus' : 'not yet scanned' }}</span></div>
-      <div class="stat panel" style="--i: 3"><small>Full PPE today</small><b class="acc">{{ d.ppe_compliant_today }}</b><span class="muted">{{ ppeRate }}% of present</span></div>
+      <div class="stat panel" style="--i: 3"><small>Checked out today</small><b class="acc">{{ d.checked_out_today }}</b><span class="muted">{{ outRate }}% of present</span></div>
     </section>
 
     <section class="grid2">
@@ -68,8 +67,8 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
         </div>
         <div class="ring">
           <svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="42" class="bg" />
-            <circle cx="50" cy="50" r="42" class="fg alt" :style="{ strokeDasharray: CIRC, strokeDashoffset: CIRC * (1 - ppeRate / 100) }" /></svg>
-          <b>{{ ppeRate }}%</b><small>PPE compliance</small>
+            <circle cx="50" cy="50" r="42" class="fg alt" :style="{ strokeDasharray: CIRC, strokeDashoffset: CIRC * (1 - outRate / 100) }" /></svg>
+          <b>{{ outRate }}%</b><small>Checked out</small>
         </div>
       </div>
     </section>
@@ -92,9 +91,9 @@ const ppeOk = (p) => p && Object.values(p).every(Boolean)
       <div class="row" style="justify-content: space-between"><h3>Today's face check-ins <small class="muted">({{ d.checked_out_today }} checked out)</small></h3><router-link to="/attendance">View all records →</router-link></div>
       <p v-if="!d.recent.length" class="muted">No one has been marked present today yet.</p>
       <div v-for="(r, i) in d.recent" :key="r.person_id" class="checkin" :style="{ animationDelay: i * 60 + 'ms' }">
-        <div class="dot" :class="!r.ppe || ppeOk(r.ppe) ? 'good' : 'bad'" />
+        <div class="dot good" />
         <div class="who"><b>{{ r.name }}</b><span class="muted">in {{ r.check_in.slice(11, 16) }}{{ r.check_out ? ' · out ' + r.check_out.slice(11, 16) : '' }} · {{ sourceLabel(r.source) }}</span></div>
-        <span class="badge" :class="!r.ppe ? 'info' : ppeOk(r.ppe) ? 'ok' : 'bad'">{{ !r.ppe ? (r.source === 'manual' ? 'Manual' : 'No PPE check') : ppeOk(r.ppe) ? 'PPE complete' : 'PPE missing' }}</span>
+        <span class="badge" :class="r.check_out ? 'ok' : 'info'">{{ r.source === 'manual' ? 'Manual' : r.check_out ? 'Checked out' : 'At work' }}</span>
       </div>
     </section>
   </template>

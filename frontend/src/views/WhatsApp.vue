@@ -55,14 +55,12 @@ async function removePhone(r) {
   r.phone = ''; r.remind_in = ''; r.remind_out = ''
   await savePhones()
 }
-// ---- bot settings: reminders, the watched group, keeping photos/videos
+// ---- bot settings: reminders, keeping photos/videos
 const cfg = ref(null)
-const groupsText = ref('')
 const cfgMsg = ref('')
 const rounds = ref(['', '', '', ''])
 async function loadCfg() {
   cfg.value = await api.get('/api/bot/settings')
-  groupsText.value = (cfg.value.groups || []).join('\n')
   const t = cfg.value.reminder_times || []
   rounds.value = [0, 1, 2, 3].map((i) => t[i] || '')
 }
@@ -77,8 +75,7 @@ async function saveCfg() {
   try {
     const times = rounds.value.filter(Boolean)
     if (!times.length) throw new Error('Set at least one check-in reminder time')
-    cfg.value = await api.put('/api/bot/settings', { ...cfg.value, reminder_times: times,
-      groups: groupsText.value.split('\n').map((g) => g.trim()).filter(Boolean) })
+    cfg.value = await api.put('/api/bot/settings', { ...cfg.value, reminder_times: times, groups: [], group_attendance: false })
     loadCfg()
     cfgMsg.value = 'Bot settings saved. The bot picks them up within 2 minutes.'
   } catch (e) { error.value = e.message }
@@ -187,7 +184,7 @@ onBeforeUnmount(() => clearInterval(timer))
     <div class="cfg-head">
       <div>
         <h3>Bot settings</h3>
-        <p class="muted small">Reminders, group photos and stored photos. The bot picks up changes within 2 minutes.</p>
+        <p class="muted small">Reminders and stored photos. The bot picks up changes within 2 minutes.</p>
       </div>
       <button @click="saveCfg">Save bot settings</button>
     </div>
@@ -236,18 +233,6 @@ onBeforeUnmount(() => clearInterval(timer))
           <li>Right before sending, the bot asks {{ cfg.app_name }} who has not checked in, and reminds only them.</li>
           <li>People checked in but not out get the check-out reminder.</li>
           <li>⚠️ They never wrote to the bot, so every message raises the ban risk: keep this at 1.</li>
-        </ul>
-      </section>
-
-      <!-- group photos -->
-      <section class="card" :class="{ off: !cfg.group_attendance }">
-        <header><span class="ico">👥</span><div><h4>Group photos</h4><small>Attendance from WhatsApp groups</small></div>
-          <label class="switch" title="Record photos posted in these groups"><input type="checkbox" v-model="cfg.group_attendance" /><i /></label></header>
-        <label>Group names <small>one per line, exactly as in WhatsApp</small><textarea v-model="groupsText" rows="3" placeholder="UAE NETKOM HSE PROGRAM" /></label>
-        <ul class="facts">
-          <li>The bot's number must be in the group.</li>
-          <li>Everyone recognised in a photo is checked in at the time it was posted.</li>
-          <li>The bot posts nothing in the group; results show on the WhatsApp group page.</li>
         </ul>
       </section>
 

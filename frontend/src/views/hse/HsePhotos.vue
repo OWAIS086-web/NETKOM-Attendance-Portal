@@ -104,7 +104,7 @@ const status = (p) => (p.status === 'done' ? (p.people.length ? (p.compliant ? [
           <div>
             <p v-if="open.names" class="muted names"><b>Written in the group:</b><br />{{ open.names }}</p>
             <p v-if="open.status !== 'done'" class="warn">{{ open.status === 'queued' ? 'Waiting to be checked…' : open.error }}</p>
-            <table v-else>
+            <div v-else class="x-scroll"><table>
               <thead><tr><th>#</th><th>Worker</th><th v-for="[k, , ico] in ITEMS" :key="k" :title="k">{{ ico }}</th><th /></tr></thead>
               <tbody>
                 <tr v-for="(p, i) in open.people" :key="p.id" :class="{ sel: sel === p.id }" @click="sel = p.id">
@@ -120,7 +120,7 @@ const status = (p) => (p.status === 'done' ? (p.people.length ? (p.compliant ? [
                   </td>
                 </tr>
               </tbody>
-            </table>
+            </table></div>
             <div class="row act">
               <button class="ghost" @click="recheck">Check again</button>
               <button class="danger" @click="remove">Delete</button>

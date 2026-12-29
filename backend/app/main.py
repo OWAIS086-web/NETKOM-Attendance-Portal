@@ -17,13 +17,13 @@ from sqlalchemy.orm import Session
 
 import cv2
 
-from . import (admin_api, alerts, botapi, chats, connects, liveness, migrations, missing, proofs, rules, training,
+from . import (admin_api, alerts, botapi, chats, connects, liveness, migrations, missing, proofs, rules,
                whatsapp_ctl)
 from .config import CORS_ORIGINS, DEFAULT_HR_PASSWORD, HR_PASSWORD, HR_USERNAME
-from .db import (Attendance, Embedding, GroupPhoto, Person, PersonPhoto, SessionLocal, User,
+from .db import (Attendance, Embedding, Person, PersonPhoto, SessionLocal, User,
                  engine, get_db)
 from .pipeline import analyze, decode_image, faces, identify, read_image
-from .reports import build_report, daily_rows, payroll_xlsx, ppe_report, ppe_xlsx
+from .reports import build_report, daily_rows, payroll_xlsx
 from .worktime import record_scan
 from .security import (authenticate, create_token, current_hr, current_hr_any, hash_password, hr_or_device,
                        verify_password)
@@ -64,7 +64,6 @@ app = FastAPI(title="NETKOM Attendance Portal API", lifespan=lifespan)
 app.include_router(whatsapp_ctl.router)
 app.include_router(admin_api.router)
 app.include_router(alerts.router)
-app.include_router(training.router)
 app.include_router(botapi.router)
 app.include_router(chats.router)
 app.include_router(missing.router)
@@ -414,7 +413,9 @@ async def attendance_mark(request: Request, file: UploadFile = File(...), db: Se
     enforce_proof=true (WhatsApp): a photo is refused when the company rule asks for a video.
     checkin_only=true: a repeat scan is never a check-out (photos posted in a WhatsApp group).
     taken_at (devices; unix seconds, at most 24 h ago): when the photo was taken.
-    group_name (WhatsApp group photos): the photo is also logged for the WhatsApp group page."""
+    group_name (WhatsApp group photos): refused, group attendance is removed (group photos are HSE AI's)."""
+    if group_name is not None and caller == "device" and not botapi.GROUPS_IN_ATTENDANCE:
+        raise HTTPException(409, "WhatsApp group attendance is turned off")
     img, live, data = await _read_scan(file, liveness_turns)
     when = None
     if taken_at is not None and caller == "device":
@@ -436,111 +437,7 @@ async def attendance_mark(request: Request, file: UploadFile = File(...), db: Se
                             enforce_proof=enforce_proof,
                             proof=(data, live is not None), when=when, checkin_only=checkin_only,
                             expect=expect if caller == "device" and expect in ("check_in", "check_out") else None)
-    if group_name is not None and caller == "device" and live is None:
-        log_group_photo(db, out, data, group_name, when or datetime.now())
     return out
-
-
-def log_group_photo(db: Session, out: dict, data: bytes, group_name: str, when: datetime) -> None:
-    """Keep a record of a WhatsApp group photo: who was recognised and how many faces were not."""
-    proof = next((r.proof_in for e in out["attendance"] if e["action"] == "check_in"
-                  for r in [db.query(Attendance).filter_by(person_id=e["person_id"], day=date.fromisoformat(e["day"])).first()]
-                  if r and r.proof_in), None)
-    if proof is None and botapi.settings(db)["save_proofs"]:
-        proof = proofs.save(data, False)
-    base = rules.defaults(db)
-    ppe = {}
-    for p in out["people"]:
-        person = db.get(Person, p["person_id"]) if p.get("person_id") is not None else None
-        if person is not None and p.get("ppe") is not None:   # only the required items
-            ppe[person.id] = rules.required_ppe(p["ppe"], rules.for_person(db, person, base)["ppe_required"])
-    people = [{"person_id": e["person_id"], "name": e["name"], "action": e["action"], "check_in": e["check_in"],
-               "ppe": ppe.get(e["person_id"])} for e in out["attendance"]]
-    unknown = sum(1 for f in out["faces"] if f.get("person_id") is None)
-    db.add(GroupPhoto(day=when.date(), taken_at=when, group_name=group_name.strip()[:100] or None, proof=proof,
-                      faces=len(out["faces"]), unknown=unknown, people=people))
-    db.commit()
-
-
-@app.get("/api/group/day")
-def group_day(day: date | None = None, db: Session = Depends(get_db), _=Depends(current_hr)):
-    """The WhatsApp group page: photos posted in the watched group(s) on a day, who is present
-    from them, and who was not seen."""
-    day = day or date.today()
-    photos = db.query(GroupPhoto).filter(GroupPhoto.day == day).order_by(GroupPhoto.taken_at).all()
-    present: dict[int, dict] = {}
-    for ph in photos:
-        for p in ph.people or []:
-            seen = present.setdefault(p["person_id"], {"person_id": p["person_id"], "name": p["name"],
-                                                       "first_seen": ph.taken_at.isoformat(timespec="seconds"),
-                                                       "photos": 0, "ppe": p.get("ppe")})
-            seen["photos"] += 1
-    people = db.query(Person.id, Person.name, Person.employee_code).order_by(Person.name).all()
-    not_seen = [{"person_id": i, "name": n, "employee_code": c} for i, n, c in people if i not in present]
-    return {
-        "day": day.isoformat(),
-        "groups": botapi.settings(db)["groups"],
-        "photos": [{"id": ph.id, "taken_at": ph.taken_at.isoformat(timespec="seconds"), "group": ph.group_name,
-                    "has_photo": proofs.path(ph.proof) is not None, "faces": ph.faces, "unknown": ph.unknown,
-                    "people": ph.people or []} for ph in photos],
-        "present": sorted(present.values(), key=lambda p: p["first_seen"]),
-        "not_seen": not_seen,
-        "total_people": len(people),
-        "sync": botapi.sync_state(db),
-        # every group with photos here (also ones no longer watched), for "Remove group"
-        "known_groups": [{"name": g, "photos": n, "watched": g in botapi.settings(db)["groups"]} for g, n in
-                         db.query(GroupPhoto.group_name, func.count(GroupPhoto.id)).filter(GroupPhoto.group_name.isnot(None))
-                         .group_by(GroupPhoto.group_name).order_by(GroupPhoto.group_name)],
-    }
-
-
-@app.delete("/api/group")
-def remove_group(name: str, checkins: bool = False, db: Session = Depends(get_db), _=Depends(current_hr)):
-    """Remove a WhatsApp group: stop watching it and delete its photo records from the group page.
-    checkins=true also deletes the check-ins its photos made (only those with no check-out since)."""
-    from .db import AppSetting
-    row = db.get(AppSetting, botapi.KEY)
-    if row and row.value and name in (row.value.get("groups") or []):
-        row.value = {**row.value, "groups": [g for g in row.value["groups"] if g != name]}
-    photos = db.query(GroupPhoto).filter(GroupPhoto.group_name == name).all()
-    removed = 0
-    if checkins:
-        for ph in photos:
-            for e in ph.people or []:
-                if e.get("action") != "check_in":
-                    continue
-                rec = db.query(Attendance).filter_by(person_id=e["person_id"], day=ph.day).first()
-                if rec and rec.check_out is None and (rec.source or "").startswith("WA group") \
-                        and rec.check_in.isoformat(timespec="seconds") == (e.get("check_in") or "")[:19]:
-                    db.delete(rec)
-                    removed += 1
-    for ph in photos:
-        db.delete(ph)
-    db.commit()
-    return {"photos": len(photos), "checkins": removed, "groups": botapi.settings(db)["groups"]}
-
-
-@app.get("/api/group/photos/{photo_id}")
-def group_photo(photo_id: int, db: Session = Depends(get_db), _=Depends(current_hr)):
-    ph = db.get(GroupPhoto, photo_id)
-    f = proofs.path(ph.proof) if ph else None
-    if f is None:
-        raise HTTPException(404, "Photo not stored")
-    return FileResponse(f, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
-
-
-@app.delete("/api/group/photos/{photo_id}")
-def group_photo_delete(photo_id: int, db: Session = Depends(get_db), _=Depends(current_hr)):
-    """Delete one group photo record and its stored picture (check-ins it made stay; delete those in Attendance)."""
-    ph = db.get(GroupPhoto, photo_id)
-    if ph is None:
-        raise HTTPException(404, "Not found")
-    f = proofs.path(ph.proof)
-    db.delete(ph)
-    db.commit()
-    if f is not None and not db.query(GroupPhoto.id).filter(GroupPhoto.proof == ph.proof).first():
-        f.unlink(missing_ok=True)
-    return {"ok": True}
 
 
 @app.post("/api/attendance/verify")
@@ -668,52 +565,10 @@ def attendance_csv(start: date, end: date, person_ids: str | None = Query(None),
 @app.get("/api/attendance/export.xlsx")
 def attendance_xlsx(start: date, end: date, person_ids: str | None = Query(None),
                     db: Session = Depends(get_db), _=Depends(current_hr)):
-    """Payroll workbook: summary per employee, daily log, and PPE misses."""
+    """Payroll workbook: summary per employee and the daily log."""
     rep = build_report(db, start, end, _parse_ids(person_ids))
-    data = payroll_xlsx(rep, ppe_report(db, start, end))
+    data = payroll_xlsx(rep)
     return _download(data, XLSX, f"payroll_{start}_{end}.xlsx")
-
-
-@app.get("/api/reports/ppe")
-def ppe_summary(start: date, end: date, db: Session = Depends(get_db),
-                _=Depends(current_hr)):
-    return ppe_report(db, start, end)
-
-
-class PpeEdit(BaseModel):
-    ok: bool = True       # HR checked the photo: everything required was worn (a wrong detection)
-
-
-def _ppe_record(db: Session, person_id: int, day: date) -> Attendance:
-    rec = db.query(Attendance).filter_by(person_id=person_id, day=day).first()
-    if rec is None or not rec.ppe:
-        raise HTTPException(404, "No PPE check for this person on this day")
-    return rec
-
-
-@app.put("/api/reports/ppe/{person_id}/{day}")
-def ppe_edit(person_id: int, day: date, body: PpeEdit, db: Session = Depends(get_db), _=Depends(current_hr)):
-    """Correct a PPE result: mark every checked item as worn (the check-in itself is not changed)."""
-    rec = _ppe_record(db, person_id, day)
-    if body.ok:
-        rec.ppe = {k: True for k in rec.ppe}
-    db.commit()
-    return {"ok": True, "ppe": rec.ppe}
-
-
-@app.delete("/api/reports/ppe/{person_id}/{day}")
-def ppe_delete(person_id: int, day: date, db: Session = Depends(get_db), _=Depends(current_hr)):
-    """Remove a day's PPE result from the report (the check-in itself stays in Attendance)."""
-    rec = _ppe_record(db, person_id, day)
-    rec.ppe = None
-    db.commit()
-    return {"ok": True}
-
-
-@app.get("/api/reports/ppe.xlsx")
-def ppe_download(start: date, end: date, db: Session = Depends(get_db),
-                 _=Depends(current_hr)):
-    return _download(ppe_xlsx(ppe_report(db, start, end)), XLSX, f"ppe_{start}_{end}.xlsx")
 
 
 # ---------------------------------------------------------------- built portal (frontend/dist)

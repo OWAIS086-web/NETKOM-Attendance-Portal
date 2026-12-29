@@ -125,7 +125,10 @@ def analyze(img, db: Session):
 
     face_heights = {pi: float(found[fi][3]) for pi, fi in face_of.items()}
     base = rules.defaults(db)
-    checks = ppe.analyze(img, people, face_heights)
+    # Gear is checked only when an item is required (never for attendance now: HSE AI checks gear), which also
+    # saves the ~7 s gear check on every attendance photo.
+    checks = (ppe.analyze(img, people, face_heights) if rules.PPE_IN_ATTENDANCE and base["ppe_required"]
+              else [{} for _ in people])
     out_people, out_faces = [], []
     for fi, f in enumerate(found):
         pid, name, score = ids[fi]

@@ -22,6 +22,7 @@ async function act(fn) {
   try { st.value = await fn() } catch (e) { error.value = e.message } finally { busy.value = false }
 }
 const start = () => act(() => api.json('/api/hse/whatsapp/start', {}))
+const sync = () => act(() => api.json('/api/hse/whatsapp/sync', {}))
 const stop = () => act(() => api.json('/api/hse/whatsapp/stop', {}))
 const setGroup = () => act(() => api.put('/api/hse/whatsapp/group', { group: group.value }))
 async function power(on) {
@@ -65,8 +66,14 @@ const label = () => ({ connected: ['Connected', 'ok'], qr: ['Scan the QR code', 
     <div class="row act">
       <button v-if="!st.running" :disabled="busy || !st.enabled || !st.installed || !st.api_key_set" @click="start">{{ st.linked ? 'Start' : 'Link (show QR code)' }}</button>
       <button v-else class="ghost" :disabled="busy" @click="stop">Stop</button>
+      <button v-if="st.running && st.state === 'connected'" :disabled="busy" title="One time: every photo the group has from the last 90 days" @click="sync">Fetch older photos</button>
       <button v-if="st.linked" class="danger" :disabled="busy" @click="unlink">Unlink</button>
     </div>
+
+    <p v-if="st.sync_note" class="note">{{ st.sync_note }}</p>
+    <p class="muted small">The first time HSE AI is connected it fetches the group's older photos once (up to 90 days back), then checks
+      new photos as they are posted. Photos posted while it was off come in when it reconnects. To fetch again, press <b>Fetch older photos</b>
+      (keep the bot phone online).</p>
 
     <h4>Group</h4>
     <div class="row">
@@ -84,4 +91,6 @@ const label = () => ({ connected: ['Connected', 'ok'], qr: ['Scan the QR code', 
 .qr img { width: 240px; background: #fff; border-radius: 12px; padding: 8px; }
 .qr p { max-width: 380px; }
 .act { margin: 14px 0; }
+.note { border-left: 3px solid #fbbf24; padding: 6px 10px; background: rgba(251,191,36,.08); border-radius: 6px; }
+.small { font-size: 13px; }
 </style>

@@ -25,12 +25,18 @@ PPE_ITEMS = ("helmet", "safety_jacket", "blue_shirt", "safety_shoes")
 STANDARD_PPE = PPE_ITEMS
 PROOFS = ("video", "photo")
 KEY = "attendance"
-BUILTIN = {"proof": os.getenv("DEFAULT_PROOF", "video"), "ppe_required": list(STANDARD_PPE), "group_photos": True}
+# Rehnuma (attendance) no longer checks safety gear: that is HSE AI's job now. No item is ever required here, so the
+# bot asks only for a clear face and nothing is stored or reported about gear. (PPE_ITEMS stays for old records.)
+PPE_IN_ATTENDANCE = False
+BUILTIN = {"proof": os.getenv("DEFAULT_PROOF", "video"), "ppe_required": [], "group_photos": True}
 
 
 def defaults(db: Session) -> dict:
     row = db.get(AppSetting, KEY)
-    return {**BUILTIN, **(row.value if row and row.value else {})}
+    out = {**BUILTIN, **(row.value if row and row.value else {})}
+    if not PPE_IN_ATTENDANCE:
+        out["ppe_required"] = []
+    return out
 
 
 def save_defaults(db: Session, values: dict) -> dict:

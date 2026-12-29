@@ -33,3 +33,11 @@ th, td { border-bottom:1px solid var(--line); padding:7px 8px; text-align:left; 
 th { color: var(--muted); font-weight: 600; }
 .badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; }
 .badge.ok { background:#14532d; color:#86efac; } .badge.bad { background:#4c0519; color:#fda4af; } .badge.info { background:#134e4a; color:#99f6e4; } .badge.warn { background:#451a03; color:#fcd34d; }
+
+/* Phones: wide tables scroll sideways inside their box, the first column (the name) stays in view and wraps. */
+.table-wrap, .x-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+@media (max-width: 700px) {
+  .panel { padding: 14px; }
+  .table-wrap tr:not(.detail) > td:first-child, .table-wrap tr > th:first-child {
+    position: sticky; left: 0; z-index: 1; background: #0a1f21; white-space: normal; min-width: 110px; max-width: 150px; }
+}

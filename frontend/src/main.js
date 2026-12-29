@@ -14,6 +14,7 @@ const router = createRouter({
     { path: '/hse', redirect: '/hse/dashboard' },
     { path: '/hse/dashboard', component: () => import('./views/hse/HseDashboard.vue') },
     { path: '/hse/present', component: () => import('./views/hse/HsePresent.vue') },
+    { path: '/hse/scorecard', component: () => import('./views/hse/HseScorecard.vue') },
     { path: '/hse/photos', component: () => import('./views/hse/HsePhotos.vue') },
     { path: '/hse/test', component: () => import('./views/hse/HseTest.vue') },
     { path: '/hse/register', component: () => import('./views/hse/HseRegister.vue') },
@@ -27,11 +28,11 @@ const router = createRouter({
     { path: '/whatsapp', component: () => import('./views/WhatsApp.vue') },
     { path: '/chats', component: () => import('./views/Chats.vue') },
     { path: '/requests', component: () => import('./views/Requests.vue') },
-    { path: '/group', component: () => import('./views/GroupAttendance.vue') },
+    { path: '/group', redirect: '/dashboard' },              // group photos moved to HSE AI
     { path: '/attendance', component: () => import('./views/Attendance.vue') },
     { path: '/missing', component: () => import('./views/Missing.vue') },
     { path: '/contacts', component: () => import('./views/Contacts.vue') },
-    { path: '/ppe', component: () => import('./views/PPEReport.vue') },
+    { path: '/ppe', redirect: '/dashboard' },                // PPE moved to HSE AI
     { path: '/settings', component: () => import('./views/Settings.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/choose' },
   ],

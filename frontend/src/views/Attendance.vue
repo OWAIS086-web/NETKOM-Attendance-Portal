@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
-import { api, ymd, sourceLabel, download, hm, PPE_ITEMS } from '../api'
+import { api, ymd, sourceLabel, download, hm } from '../api'
 import { ask } from '../dialog'
 import AuthMedia from '../components/AuthMedia.vue'
 
@@ -141,7 +141,6 @@ async function removeDay(r) {
     await load()
   } catch (err) { error.value = err.message }
 }
-const ppeText = (p) => (p ? PPE_ITEMS.filter((i) => i.key in p).map((i) => `${p[i.key] ? '✔' : '✘'} ${i.label}`).join(' · ') : 'No PPE check')
 
 onMounted(async () => {
   people.value = await api.get('/api/people')
@@ -274,14 +273,13 @@ watch([range, selected], load, { deep: true })
           <p v-if="editMsg" class="ok">{{ editMsg }}</p>
           <p v-if="!single.records.length" class="muted">No attendance in this range.</p>
           <div v-else class="summary-wrap"><table>
-            <thead><tr><th>Date</th><th>In</th><th>Out</th><th>Hours</th><th>Source</th><th>PPE (required items)</th><th>Photo / video</th><th></th></tr></thead>
+            <thead><tr><th>Date</th><th>In</th><th>Out</th><th>Hours</th><th>Source</th><th>Photo / video</th><th></th></tr></thead>
             <tbody>
               <tr v-for="r in single.records" :key="r.day">
                 <td>{{ r.day }}</td>
                 <td>{{ r.check_in.slice(11, 16) }}</td><td>{{ r.check_out ? r.check_out.slice(11, 16) : '–' }}</td>
                 <td>{{ hm(r.worked_min) || '–' }}</td>
                 <td>{{ sourceLabel(r.source) }}<span v-if="r.liveness === 'passed'" class="badge ok" title="Live video check passed">live</span><span v-else-if="r.liveness === 'no_turn'" class="badge warn" title="Video without a head turn: the face was recognised but the live check could not run. Open the video to check.">no turn</span></td>
-                <td>{{ ppeText(r.ppe) }}</td>
                 <td class="nowrap">
                   <button v-if="r.proof_in" class="ghost tiny" @click="showProof(single, r, 'in')">In</button>
                   <button v-if="r.proof_out" class="ghost tiny" @click="showProof(single, r, 'out')">Out</button>

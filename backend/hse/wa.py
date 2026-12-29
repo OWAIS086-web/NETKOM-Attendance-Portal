@@ -20,6 +20,7 @@ DATA = store.ROOT / "whatsapp"
 DATA.mkdir(parents=True, exist_ok=True)
 STATUS = DATA / "status.json"
 PID_FILE = DATA / "watcher.pid"
+SYNC_FILE = DATA / "sync_request"      # the watcher asks the phone for the group's earlier photos
 OFF_FILE = DATA / "off"               # HR turned HSE WhatsApp OFF: stays off after restarts
 _venv = REPO / "whatsapp_bot" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 PYTHON = os.getenv("HSE_WATCHER_PYTHON", str(_venv))   # needs neonize (the bot's venv has it)
@@ -136,13 +137,20 @@ def unlink() -> None:
     STATUS.unlink(missing_ok=True)
 
 
+def request_sync() -> None:
+    """Fetch older photos: the running watcher picks this up within a few seconds."""
+    if not running():
+        raise RuntimeError("Start HSE WhatsApp first.")
+    SYNC_FILE.touch()
+
+
 def status() -> dict:
     data = {"state": "stopped", "qr": None}
     if running():
         try:
             raw = json.loads(STATUS.read_text(encoding="utf-8"))
             data = {"state": raw.get("state", "starting"), "qr": raw.get("qr_png"), "updated": raw.get("updated"),
-                    "group_found": raw.get("group_found")}
+                    "group_found": raw.get("group_found"), "sync_note": raw.get("sync_note")}
         except (OSError, ValueError):
             data = {"state": "starting", "qr": None}
     return {**data, "running": running(), "linked": linked(), "enabled": enabled(), "group": group(),

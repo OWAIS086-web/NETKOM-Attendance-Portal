@@ -79,6 +79,29 @@ from datetime import date
 csv = c.get(f"/api/hse/presence.csv?start={date.today()}&end={date.today()}").text
 assert "Aamir S." in csv and "All gear" in csv
 
+# scorecard: 1 point for present + 1 per gear item, out of 5 per site day
+sc = c.get("/api/hse/scorecard?days=90").json()
+today = date.today().isoformat()
+assert sc["site_days"] == [today]
+w1 = sc["workers"][0]
+assert w1["days"][today]["score"] == 5 and w1["percent"] == 100 and w1["present_days"] == 1 and w1["full_days"] == 1
+p1 = again["people"][0]["id"]
+c.put(f"/api/hse/people/{p1}", json={"helmet": False, "safety_jacket": True, "blue_shirt": True, "safety_shoes": True,
+                                     "worker_id": 1})
+w1 = c.get("/api/hse/scorecard?days=7").json()["workers"][0]
+assert w1["days"][today]["score"] == 4 and w1["percent"] == 80 and w1["days"][today]["missing"] == ["Helmet"]
+assert w1["items"]["helmet"] == 0 and w1["items"]["safety_shoes"] == 1
+mo = c.get("/api/hse/scorecard/monthly?months=3").json()
+this = today[:7]
+assert [m["month"] for m in mo["months"]][-1] == this and len(mo["months"]) == 3
+m1 = mo["workers"][0]["months"][this]
+assert (m1["points"], m1["max"], m1["percent"], m1["present_days"]) == (4, 5, 80, 1) and mo["months"][-1]["team_percent"] == 80
+assert "80" in c.get("/api/hse/scorecard/monthly.csv?months=3").text
+scsv = c.get("/api/hse/scorecard.csv?days=90").text
+assert "Aamir S." in scsv and "Score %" in scsv and today in scsv
+c.put(f"/api/hse/people/{p1}", json={"helmet": True, "safety_jacket": True, "blue_shirt": True, "safety_shoes": True,
+                                     "worker_id": 1})
+
 # test a photo: result now; with save=true it is kept and checked at once
 t = c.post("/api/hse/test", files={"file": ("t.jpg", b"x", "image/jpeg")}, data={"save": "true"}).json()
 assert t["status"] == "done" and len(t["people"]) == 2 and t["people"][0]["name"] == "Aamir S."
@@ -88,13 +111,16 @@ jobs.add_photo(b"train", "training", msg_id="train:x.jpg")
 assert c.get("/api/hse/photos").json()["total"] == 2 and c.get("/api/hse/dashboard").json()["today"]["photos"] == 2
 
 # register: one face per photo; the same employee ID adds a face photo; edit
-engine.face_vectors = lambda img: [np.ones(128, np.float32)]
+one_face = [np.array([30, 15, 40, 45], np.float32)]          # x, y, w, h: the first worker of fake_analyze
+engine.faces.detect = lambda img: one_face
+engine.faces.embed = lambda img, f: np.ones(128, np.float32)
 import cv2
 ok, png = cv2.imencode(".png", np.zeros((20, 20, 3), np.uint8))
 r1 = c.post("/api/hse/workers", data={"name": "Bilal Khan", "employee_id": "555"}, files={"file": ("f.png", png.tobytes(), "image/png")}).json()
 r2 = c.post("/api/hse/workers", data={"name": "Bilal Khan", "employee_id": "555"}, files={"file": ("f.png", png.tobytes(), "image/png")}).json()
 assert r1["new"] and not r2["new"] and r2["id"] == r1["id"] and r2["samples"] == 2
-engine.face_vectors = lambda img: [np.ones(128, np.float32)] * 2
+assert r1["face"] == [30, 15, 70, 60] and r1["gear"]["ppe"]["helmet"] is True     # shown on the Register page
+engine.faces.detect = lambda img: one_face * 2
 assert c.post("/api/hse/workers", data={"name": "Two People"}, files={"file": ("f.png", png.tobytes(), "image/png")}).status_code == 422
 assert c.put(f"/api/hse/workers/{r1['id']}", json={"name": "Bilal A. Khan", "employee_id": "20023058796914"}).status_code == 409
 assert c.put(f"/api/hse/workers/{r1['id']}", json={"name": "Bilal A. Khan", "employee_id": "556"}).json()["ok"]
@@ -165,6 +191,57 @@ assert hse_shoes(0.9, 0.0, False, 0.0)          # the detector sees shoes
 assert hse_shoes(0.0, 0.2, True, 0.8)           # feet in the photo, tan shoes on sand (skin-coloured): still shoes
 assert not hse_shoes(0.0, 0.0, False, 0.0)      # close-up, feet not in the photo
 assert not hse_shoes(0.0, 0.7, True, 0.0)       # the detector is sure: no shoes
+print("OK")
+"""
+    p = subprocess.run([sys.executable, "-c", code], cwd=BACKEND, env=_env(tmp_path), capture_output=True, text=True,
+                       timeout=300)
+    assert p.returncode == 0 and p.stdout.strip().endswith("OK"), p.stderr[-2000:]
+
+
+def test_watcher_remembers_where_to_fetch_missed_photos(tmp_path):
+    """Photos posted while HSE AI was off: the watcher keeps the group's newest message as the starting point
+    for asking the phone (else WhatsApp's own session store), and reads WhatsApp history for the group's photos."""
+    bot_py = REPO / "whatsapp_bot" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if not bot_py.exists():
+        import pytest
+        pytest.skip("bot venv (neonize) not installed")
+    code = r"""
+import sqlite3
+import hse_watcher.__main__ as w
+g = '1203-1@g.us'
+assert w.session_anchor(g) is None                                   # no session store yet
+con = sqlite3.connect(w.DATA / 'session.sqlite3')
+con.execute('create table whatsmeow_message_secrets(our_jid, chat_jid, sender_jid, message_id, key)')
+con.execute("insert into whatsmeow_message_secrets values ('971500:3@s.whatsapp.net', ?, '971522@s.whatsapp.net', 'OLD', 'k')", (g,))
+con.execute("insert into whatsmeow_message_secrets values ('971500:3@s.whatsapp.net', ?, '971500@s.whatsapp.net', 'NEW', 'k')", (g,))
+con.commit(); con.close()
+a = w.session_anchor(g)
+assert a[0] == 'NEW' and a[2] is True, a                              # newest row, sent by the linked phone itself
+w.remember(g, 'B', 200.0, False); w.remember(g, 'A', 100.0, False); w.remember(g, 'C', 300.0, True); w.remember(g, 'B2', 150.0, False)
+assert w.anchors()[g] == {'newest': ['C', 300.0, True], 'oldest': ['A', 100.0, False]}
+src = open(w.__file__, encoding='utf-8').read()
+assert w.HISTORY_DAYS == 90 and 'int((ts or time.time()) * 1000)' in src and 'int(oldest[2] * 1000)' in src   # ms, as WhatsApp expects
+assert 'BACKFILL_DONE.exists()' in src and 'b["tried"] = True' in src          # the older photos are fetched once
+assert 'fill_gap(src.Chat' in src and 'oldest is not None' in src               # new message fills the gap before it
+assert '@client.event(HistorySyncEv)' in src and 'is_hse_group(gname)' in src.split('def _history')[1].split('def sync_loop')[0]
+print('OK')
+"""
+    p = subprocess.run([str(bot_py), "-c", code], cwd=REPO, capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "PYTHONUTF8": "1", "HSE_DATA_DIR": str(tmp_path)})
+    assert p.returncode == 0 and p.stdout.strip() == "OK", p.stderr[-2000:]
+
+
+def test_only_whole_people_are_counted(tmp_path):
+    """A harness tag on someone's chest (a small box inside them, no face) is not a worker; a whole person turned away
+    (tall, no face, on their own) still is."""
+    code = r"""
+from hse.engine import complete_people
+H = 600
+people = [([360, 60, 500, 470], 0), ([20, 50, 200, 490], 0), ([415, 185, 445, 250], 0),      # 2 workers + the tag
+          ([600, 70, 720, 480], 0), ([240, 300, 300, 420], 0)]                                # turned away + a bag
+kept, face_of = complete_people(people, {0: 0, 1: 1}, H)
+assert [b for b, _ in kept] == [[360, 60, 500, 470], [20, 50, 200, 490], [600, 70, 720, 480]], kept
+assert face_of == {0: 0, 1: 1}
 print("OK")
 """
     p = subprocess.run([sys.executable, "-c", code], cwd=BACKEND, env=_env(tmp_path), capture_output=True, text=True,

@@ -1,8 +1,5 @@
-"""Chats page (messages in the bot's private chats) and removing a WhatsApp group."""
-from datetime import date, datetime, time
-
-from app import botapi, chats
-from app.db import AppSetting, Attendance, ChatMessage, GroupPhoto
+"""Chats page (messages in the bot's private chats)."""
+from app import chats
 from tests.test_bot_features import client, db, people  # noqa: F401  (fixtures)
 
 
@@ -19,28 +16,6 @@ def test_chat_messages_saved_and_listed(db, people):
     assert ali_conv["count"] == 2 and ali_conv["last"]["text"] == "Hello Ali"
     msgs = c.get("/api/chats/923001111111").json()
     assert [(m["direction"], m["kind"], m["text"]) for m in msgs] == [("in", "text", "hi"), ("out", "image", "Hello Ali")]
-
-
-def test_remove_group_stops_watching_and_deletes_its_photos(db, people):
-    from app import main
-    ali, sara, _ = people
-    db.add(AppSetting(key=botapi.KEY, value={"groups": ["Old group", "Site A"]}))
-    day = date.today()
-    t_in = datetime.combine(day, time(8, 0))
-    db.add(Attendance(person_id=ali.id, day=day, check_in=t_in, source="WA group"))
-    db.add(Attendance(person_id=sara.id, day=day, check_in=t_in, source="WA +92300"))      # not from the group
-    db.add(GroupPhoto(day=day, taken_at=t_in, group_name="Old group", people=[
-        {"person_id": ali.id, "name": "Ali", "action": "check_in", "check_in": t_in.isoformat()},
-        {"person_id": sara.id, "name": "Sara", "action": "already", "check_in": t_in.isoformat()}]))
-    db.add(GroupPhoto(day=day, taken_at=t_in, group_name="Site A", people=[]))
-    db.commit()
-    c = client(db, main.app.router)
-    groups = {g["name"]: g for g in c.get("/api/group/day").json()["known_groups"]}
-    assert set(groups) == {"Old group", "Site A"} and groups["Old group"]["watched"]
-    r = c.delete("/api/group", params={"name": "Old group", "checkins": "true"}).json()
-    assert r == {"photos": 1, "checkins": 1, "groups": ["Site A"]}
-    assert db.query(GroupPhoto).count() == 1
-    assert [a.person_id for a in db.query(Attendance)] == [sara.id]        # only the group's own check-in went
 
 
 def test_chat_photos_are_stored_once_and_served(db, people, tmp_path, monkeypatch):

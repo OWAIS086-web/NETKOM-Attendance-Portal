@@ -3,7 +3,15 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '../../api'
 import { ask } from '../../dialog'
-import { when } from './hse'
+import { ITEMS, region, when } from './hse'
+
+const FACE_AT = 0.3          // seconds after saving: the face is drawn
+const GEAR_AT = 1.1          // ... then one gear item every GEAR_STEP seconds
+const GEAR_STEP = 0.75
+function brackets(f) {        // target-lock corners on the face
+  const [x1, y1, x2, y2] = f, k = (x2 - x1) * 0.28
+  return `M${x1} ${y1 + k}V${y1}H${x1 + k}M${x2 - k} ${y1}H${x2}V${y1 + k}M${x2} ${y2 - k}V${y2}H${x2 - k}M${x1 + k} ${y2}H${x1}V${y2 - k}`
+}
 
 const file = ref(null)
 const preview = ref('')
@@ -48,7 +56,7 @@ async function save() {
     fd.append('phone', w ? (w.phone || '') : form.value.phone.trim())
     if (w) fd.append('worker_id', w.id)
     fd.append('file', file.value)
-    const [r] = await Promise.all([api.form('/api/hse/workers', fd), new Promise((res) => setTimeout(res, 1400))])
+    const [r] = await Promise.all([api.form('/api/hse/workers', fd), new Promise((res) => setTimeout(res, 1200))])
     result.value = r
     phase.value = 'done'
     delete thumbs.value[r.id]
@@ -114,14 +122,40 @@ const step = computed(() => (phase.value === 'done' ? 3 : phase.value === 'scann
           </div>
         </div>
         <div v-else class="viewer" :class="phase">
-          <div class="frame"><img :src="preview" alt="" /><div v-if="phase === 'scanning'" class="beam" /></div>
-          <svg class="orbit" viewBox="0 0 200 200"><circle cx="100" cy="100" r="96" class="o1" /><circle cx="100" cy="100" r="88" class="o2" /></svg>
-          <div v-if="phase === 'done'" class="tick"><svg viewBox="0 0 52 52"><circle cx="26" cy="26" r="24" /><path d="M15 27l7 7 15-16" /></svg></div>
+          <div class="frame">
+            <img :src="preview" alt="" />
+            <div class="scanlines" />
+            <div v-if="phase === 'scanning'" class="sweep" />
+            <div v-if="phase === 'scanning'" class="beam" />
+            <svg v-if="phase === 'done' && result" class="reveal" :viewBox="`0 0 ${result.width} ${result.height}`" preserveAspectRatio="xMidYMid meet">
+              <g class="lock" :style="{ animationDelay: FACE_AT + 's' }">
+                <circle :cx="(result.face[0] + result.face[2]) / 2" :cy="(result.face[1] + result.face[3]) / 2" :r="(result.face[2] - result.face[0]) * 0.85" class="ring" />
+                <path :d="brackets(result.face)" class="brk" />
+              </g>
+              <template v-if="result.gear">
+                <rect v-for="([k], i) in ITEMS" :key="k" class="gear" :class="result.gear.ppe[k] ? 'yes' : 'no'" pathLength="100"
+                      v-bind="region(result.gear.box, k)" rx="8"
+                      :style="{ animationDelay: GEAR_AT + i * GEAR_STEP + 's' }" />
+              </template>
+            </svg>
+          </div>
+          <svg class="orbit" viewBox="0 0 200 200"><circle cx="100" cy="100" r="96" class="o1" /><circle cx="100" cy="100" r="88" class="o2" />
+            <circle cx="100" cy="100" r="99" class="o3" /><path d="M100 0v9M100 191v9M0 100h9M191 100h9" class="oticks" /></svg>
+          <div v-if="phase === 'done'" class="tick" :style="{ animationDelay: (result?.gear ? GEAR_AT + 4 * GEAR_STEP : GEAR_AT) + 's' }"><svg viewBox="0 0 52 52"><circle cx="26" cy="26" r="24" /><path d="M15 27l7 7 15-16" /></svg></div>
         </div>
         <div v-if="preview" class="status">
-          <template v-if="phase === 'scanning'"><span class="spin" /> Reading the face…</template>
-          <template v-else-if="phase === 'done'"><b class="ok">{{ result.new ? 'Worker registered' : 'Face photo added' }}</b>
-            <span class="muted">{{ result.name }} · {{ result.samples }} face photo{{ result.samples > 1 ? 's' : '' }}</span></template>
+          <template v-if="phase === 'scanning'"><span class="hud">SCANNING FACE · CHECKING GEAR</span></template>
+          <template v-else-if="phase === 'done'"><span class="hud done" :style="{ animationDelay: FACE_AT + 0.4 + 's' }">{{ result.new ? 'SUBJECT ENROLLED' : 'FACE PRINT ADDED' }}</span>
+            <b class="ok">{{ result.new ? 'Worker registered' : 'Face photo added' }}</b>
+            <span class="muted">{{ result.name }} · {{ result.samples }} face photo{{ result.samples > 1 ? 's' : '' }}</span>
+            <div class="found">
+              <span class="pill yes" :style="{ animationDelay: FACE_AT + 's' }">🙂 Face</span>
+              <template v-if="result.gear">
+                <span v-for="([k, label, ico], i) in ITEMS" :key="k" class="pill" :class="result.gear.ppe[k] ? 'yes' : 'no'"
+                      :style="{ animationDelay: GEAR_AT + i * GEAR_STEP + 's' }">{{ ico }} {{ label }} {{ result.gear.ppe[k] ? '✓' : '✗' }}</span>
+              </template>
+              <span v-else class="muted small nogear" :style="{ animationDelay: GEAR_AT + 's' }">Whole body not in the photo: gear not checked</span>
+            </div></template>
           <template v-else-if="phase === 'failed'"><b class="err">{{ error }}</b></template>
           <template v-else><span class="muted">{{ addTo ? 'Photo ready. Press Save.' : 'Photo ready. Add the details and save.' }}</span></template>
         </div>
@@ -210,20 +244,48 @@ const step = computed(() => (phase.value === 'done' ? 3 : phase.value === 'scann
 .btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
 .small { padding: 6px 11px; font-size: 13px; }
 .viewer { position: relative; width: min(300px, 78vw); aspect-ratio: 1; display: grid; place-items: center; }
-.frame { position: absolute; inset: 14px; border-radius: 50%; overflow: hidden; background: #000; box-shadow: 0 0 0 3px #2a1d05, 0 0 40px rgba(251,191,36,.25); }
-.frame img { width: 100%; height: 100%; object-fit: cover; }
-.scanning .frame img { filter: saturate(1.2) brightness(.85); }
+.frame { position: absolute; inset: 14px; border-radius: 50%; overflow: hidden; background: #000; box-shadow: 0 0 0 3px #000, 0 0 0 4px #d4af37, 0 0 40px rgba(212,175,55,.3); }
+.frame img { width: 100%; height: 100%; object-fit: contain; }
+.reveal { position: absolute; inset: 0; width: 100%; height: 100%; }
+.reveal rect, .reveal circle, .reveal path { fill: transparent; stroke-width: 3; vector-effect: non-scaling-stroke; stroke-dasharray: 100; stroke-dashoffset: 100; opacity: 0;
+  animation: outline .55s ease-out forwards; }
+.reveal .lock { transform-box: fill-box; transform-origin: center; opacity: 0; animation: lockon .55s cubic-bezier(.2, .9, .3, 1.15) forwards; }
+.reveal .lock circle, .reveal .lock path { stroke: #f5d76e; filter: drop-shadow(0 0 4px #d4af37); stroke-dasharray: none; opacity: 1; animation: none; }
+.reveal .lock .ring { stroke-width: 1.5; stroke-dasharray: 6 4; }
+.reveal .lock .brk { stroke-width: 3; }
+@keyframes lockon { 0% { opacity: 0; transform: scale(3.2) rotate(120deg); } 60% { opacity: 1; } 80% { transform: scale(.92) rotate(-4deg); } 100% { opacity: 1; transform: scale(1) rotate(0); } }
+.scanlines { position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(0deg, rgba(0,0,0,.25) 0 1px, transparent 1px 3px); }
+.sweep { position: absolute; inset: 0; border-radius: 50%; background: conic-gradient(from 0deg, rgba(212,175,55,.5), rgba(212,175,55,0) 25%, transparent); animation: spin 1.6s linear infinite; }
+.o3 { stroke: #e11d48; stroke-width: 1; stroke-dasharray: 40 160; animation: spin 2.4s linear infinite; opacity: 0; }
+.scanning .o3 { opacity: .9; }
+.oticks { stroke: #d4af37; stroke-width: 2; }
+.hud { font: 700 12px/1.6 Consolas, "Courier New", monospace; letter-spacing: .25em; color: #f5d76e; white-space: nowrap; overflow: hidden; display: inline-block;
+  border-right: 2px solid #d4af37; padding-right: 4px; animation: typing 1.2s steps(30) both, caret .5s step-end infinite; }
+.hud.done { max-width: 0; animation: typing 1s steps(18) forwards, caret .5s step-end infinite; text-shadow: 0 0 8px #d4af37; }
+@keyframes typing { from { max-width: 0; } to { max-width: 100%; } }
+@keyframes caret { 50% { border-color: transparent; } }
+.reveal .gear.yes { stroke: #f5d76e; filter: drop-shadow(0 0 3px #d4af37); } .reveal .gear.no { stroke: #ff3b5c; filter: drop-shadow(0 0 3px #e11d48); }
+@keyframes outline { 0% { opacity: 1; stroke-dashoffset: 100; fill: transparent; } 70% { stroke-dashoffset: 0; }
+  100% { opacity: 1; stroke-dashoffset: 0; fill: rgba(255,255,255,.06); } }
+.found { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 8px; max-width: 420px; }
+.pill { padding: 4px 10px; border-radius: 999px; font-size: 12px; border: 1px solid; opacity: 0; animation: pop .35s cubic-bezier(.3, 1.6, .5, 1) forwards; }
+.pill.yes { background: #1c1606; color: #f5d76e; border-color: #d4af37; }
+.pill.no { background: #2a0610; color: #ff8fa3; border-color: #e11d48; }
+.nogear { opacity: 0; animation: pop .35s forwards; }
+@keyframes pop { from { opacity: 0; transform: scale(.6); } to { opacity: 1; transform: scale(1); } }
+.scanning .frame img { filter: brightness(.55) contrast(1.15) sepia(.5) saturate(1.4) hue-rotate(-12deg); }
 .beam { position: absolute; left: 0; right: 0; height: 30%; background: linear-gradient(180deg, transparent, rgba(251,191,36,.55)); border-bottom: 2px solid #fbbf24; animation: beam 1.4s ease-in-out infinite alternate; }
 @keyframes beam { from { top: -30%; } to { top: 100%; } }
 .orbit { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .orbit circle { fill: none; transform-origin: 100px 100px; }
-.o1 { stroke: #fbbf24; stroke-width: 2; stroke-dasharray: 90 40 20 40; stroke-linecap: round; animation: spin 6s linear infinite; opacity: .7; }
+.o1 { stroke: #d4af37; stroke-width: 2; stroke-dasharray: 90 40 20 40; stroke-linecap: round; animation: spin 6s linear infinite; opacity: .7; }
 .o2 { stroke: #f59e0b; stroke-width: 1; stroke-dasharray: 3 7; animation: spin 14s linear infinite reverse; opacity: .7; }
 .scanning .o1 { animation-duration: 1.2s; opacity: 1; }
 .done .o1 { stroke: #22c55e; animation-duration: 10s; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.tick { position: absolute; right: 10px; bottom: 10px; width: 56px; animation: bounce .5s .2s cubic-bezier(.3, 1.6, .5, 1) both; }
-.tick circle { fill: #052e1a; stroke: #22c55e; stroke-width: 3; } .tick path { fill: none; stroke: #4ade80; stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 36; stroke-dashoffset: 36; animation: draw .4s .5s forwards; }
+.tick { position: absolute; right: 10px; bottom: 10px; width: 56px; animation: bounce .5s cubic-bezier(.3, 1.6, .5, 1) both; }
+.tick circle { fill: #052e1a; stroke: #22c55e; stroke-width: 3; } .tick path { fill: none; stroke: #4ade80; stroke-width: 5; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 36; stroke-dashoffset: 36; animation: draw .4s .3s forwards; }
+.tick path { animation-delay: inherit; }
 @keyframes draw { to { stroke-dashoffset: 0; } }
 @keyframes bounce { from { transform: scale(0); } }
 .status { min-height: 44px; display: flex; flex-direction: column; align-items: center; gap: 2px; text-align: center; }

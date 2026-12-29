@@ -7,7 +7,7 @@ from sqlalchemy.pool import StaticPool
 
 from app import worktime as W
 from app.db import Attendance, Base, Person
-from app.reports import build_report, payroll_xlsx, ppe_report
+from app.reports import build_report, daily_rows, payroll_xlsx
 
 
 @pytest.fixture
@@ -54,10 +54,9 @@ def test_report_present_absent_hours(db):
     s = next(p for p in rep["people"] if p["name"] == "Sara")
     assert (s["present"], s["absent"]) == (0, 4)
 
-    ppe = ppe_report(db, start, start + timedelta(days=3))
-    assert ppe["totals"]["checked"] == 2 and ppe["totals"]["compliant"] == 1 and ppe["totals"]["safety_shoes"] == 1
-    assert ppe["violations"][0]["missing"] == ["safety_shoes"] and "site" not in ppe["violations"][0]
-    assert payroll_xlsx(rep, ppe)[:2] == b"PK"   # a valid workbook
+    assert payroll_xlsx(rep)[:2] == b"PK"   # a valid workbook
+    header = next(daily_rows(rep))
+    assert "Helmet" not in header and header[-1] == "Liveness"          # no PPE columns (HSE AI checks gear)
 
 
 def test_company_rules_apply_to_everyone(db):
@@ -66,18 +65,18 @@ def test_company_rules_apply_to_everyone(db):
     sara, ali = Person(name="Sara"), Person(name="Ali")
     db.add_all([sara, ali])
     db.commit()
-    assert rules.for_person(db, sara) == {"proof": "video", "ppe_required": list(rules.STANDARD_PPE),
+    assert rules.for_person(db, sara) == {"proof": "video", "ppe_required": [],
                                           "group_photos": True, "site": None, "needs_location": False}
     rules.save_defaults(db, {"proof": "photo", "ppe_required": ["helmet", "safety_shoes", "safety_gloves"],
                              "group_photos": True})
-    assert rules.for_person(db, ali)["ppe_required"] == ["helmet", "safety_shoes"]   # old gloves setting dropped
+    assert rules.for_person(db, ali)["ppe_required"] == []     # an old PPE setting is ignored: no gear check here
 
     worn = {"helmet": True, "safety_jacket": False, "blue_shirt": False, "safety_shoes": True}
     crew = {"people": [{"person_id": p.id, "ppe": dict(worn), "face": None} for p in (sara, ali)], "faces": []}
     out = attach_attendance(crew, db, "WA +92", liveness="not_checked", enforce_proof=True, lat=24.8, lon=67.0)
     assert sorted(e["name"] for e in out["attendance"]) == ["Ali", "Sara"] and out["rejected"] == []
     rec = db.query(Attendance).filter_by(person_id=ali.id).one()
-    assert rec.ppe == {"helmet": True, "safety_shoes": True}           # only the required items are stored
+    assert rec.ppe is None                                             # no gear stored on attendance
     assert rec.location == {"in": {"lat": 24.8, "lon": 67.0}}          # stored, not checked
 
     rules.save_defaults(db, {"proof": "video", "ppe_required": [], "group_photos": False})
@@ -107,7 +106,7 @@ def test_settings_api_and_removed_endpoints(db):
     c = TestClient(app)
     r = c.put("/api/settings/attendance", json={"proof": "photo", "ppe_required": ["safety_glasses", "safety_shoes", "helmet"],
                                                 "group_photos": True}).json()
-    assert r["ppe_required"] == ["helmet", "safety_shoes"] and r["proof"] == "photo"
+    assert r["ppe_required"] == [] and r["proof"] == "photo"
     assert c.put("/api/settings/attendance", json={"proof": "selfie"}).status_code == 422
     for path in ("/api/sites", "/api/shifts", "/api/holidays", "/api/leaves"):
         assert c.get(path).status_code == 404

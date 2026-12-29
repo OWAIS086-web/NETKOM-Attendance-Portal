@@ -48,12 +48,15 @@ DEFAULTS = {
     "contact_days": 30,            # remind only people who wrote to the bot in the last N days
     "app_reminders": True,         # the bot also reminds everyone ConnectsPlus lists as not checked in
     "app_reminder_rounds": 1,      # ... at the first N reminder_times (they never wrote to the bot: ban risk)
-    "groups": ["UAE NETKOM HSE PROGRAM"],
-    "group_attendance": True,
+    "groups": [],                  # WhatsApp group attendance is off in Rehnuma (group photos are HSE AI's)
+    "group_attendance": False,
     "save_proofs": True,
     "keep_days": 90,
 }
 NOTICE_MAX_AGE = timedelta(days=3)
+# Attendance from WhatsApp group photos is removed from Rehnuma: the HSE group belongs to HSE AI, which has its
+# own WhatsApp link. Rehnuma's bot gets no group to watch from these settings, so it reads no group at all.
+GROUPS_IN_ATTENDANCE = False
 _HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
 router = APIRouter(prefix="/api/bot", tags=["whatsapp bot"])
@@ -67,6 +70,8 @@ def settings(db: Session) -> dict:
         first = cfg["check_in"]
         cfg["reminder_times"] = sorted({first, *[t for t in DEFAULTS["reminder_times"] if t > first]})[:4]
     cfg["check_in"] = cfg["reminder_times"][0]
+    if not GROUPS_IN_ATTENDANCE:      # Rehnuma reads no WhatsApp group: the bot ignores every group message
+        cfg["groups"], cfg["group_attendance"] = [], False
     return cfg
 
 
@@ -327,13 +332,6 @@ def _save_sync(db: Session, value: dict) -> dict:
         row.value = value
     db.commit()
     return sync_state(db)
-
-
-@router.post("/group-sync")
-def request_group_sync(db: Session = Depends(get_db), _=Depends(current_hr)):
-    """HR asks the bot to fetch today's photos from the watched group(s) again (e.g. posted while
-    the bot was off). The bot picks the request up within a minute; nothing is sent to the group."""
-    return _save_sync(db, {"requested_at": datetime.now().isoformat(timespec="seconds"), "done_at": None, "note": None})
 
 
 class SyncDoneIn(BaseModel):

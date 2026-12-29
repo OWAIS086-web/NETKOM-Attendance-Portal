@@ -129,7 +129,9 @@ def test_check_out_reminder_and_window(db, people):
 def test_reminders_switched_off(db, people):
     c = client(db, botapi.router)
     cfg = c.get("/api/bot/settings").json()
-    assert cfg["groups"] == ["UAE NETKOM HSE PROGRAM"] and cfg["reminder_times"] == ["08:00", "09:00", "10:00", "11:00"]
+    assert cfg["groups"] == [] and cfg["group_attendance"] is False and cfg["reminder_times"] == ["08:00", "09:00", "10:00", "11:00"]
+    saved = c.put("/api/bot/settings", json={**cfg, "groups": ["Site A"], "group_attendance": True}).json()
+    assert saved["groups"] == [] and saved["group_attendance"] is False       # Rehnuma reads no WhatsApp group
     assert c.put("/api/bot/settings", json={**cfg, "reminder_times": ["7:5"]}).status_code == 422
     assert c.put("/api/bot/settings", json={**cfg, "reminder_times": ["07:00"] * 5}).status_code == 422
     assert c.put("/api/bot/settings", json={**cfg, "reminder_times": ["10:00", "7:30"]}).json()["reminder_times"] \
@@ -257,39 +259,20 @@ def test_training_photo_delete_one(tmp_path, monkeypatch):
         training.delete_photo("../labels.jsonl")
 
 
-def test_group_page_lists_photos_present_and_absent(db, tmp_path, monkeypatch):
-    from app.main import attach_attendance, group_day, log_group_photo
-    monkeypatch.setattr(proofs, "ROOT", tmp_path / "proofs")
-    a, b, c, d = Person(name="A"), Person(name="B"), Person(name="C"), Person(name="D")
-    db.add_all([a, b, c, d])
-    db.commit()
-    t = datetime.now().replace(microsecond=0)
-    res = {"people": [{"person_id": p.id, "ppe": {"helmet": p is a, "safety_glasses": False}, "face": None}
-                      for p in (a, b)],
-           "faces": [{"person_id": a.id}, {"person_id": b.id}, {"person_id": None}]}
-    out = attach_attendance(res, db, "WA group", proof=(_jpeg(), False), when=t, checkin_only=True)
-    log_group_photo(db, out, _jpeg(), "UAE NETKOM HSE PROGRAM", t)
-    log_group_photo(db, {"attendance": [], "people": [], "faces": [{"person_id": None}]}, _jpeg(), "UAE NETKOM HSE PROGRAM",
-                    t + timedelta(minutes=5))                                   # nobody recognised: still listed
-    page = group_day(date.today(), db)
-    assert [len(p["people"]) for p in page["photos"]] == [2, 0]
-    assert page["photos"][0]["unknown"] == 1 and page["photos"][1]["unknown"] == 1
-    assert page["photos"][0]["has_photo"] and page["photos"][1]["has_photo"]
-    assert [p["name"] for p in page["present"]] == ["A", "B"]
-    first = page["photos"][0]["people"][0]["ppe"]
-    assert first["helmet"] is True and "safety_glasses" not in first        # only the required items
-    assert [p["name"] for p in page["not_seen"]] == ["C", "D"] and "leave" not in page["not_seen"][0]
-
-
-def test_group_sync_request_reaches_the_bot_once(db, people, monkeypatch):
-    c = client(db, botapi.router)
-    monkeypatch.setattr(botapi, "queue_reminders", lambda db: None)
-    assert c.get("/api/bot/outbox").json()["sync_request"] is None
-    req = c.post("/api/bot/group-sync").json()["requested_at"]
-    assert c.get("/api/bot/outbox").json()["sync_request"] == req
-    done = c.post("/api/bot/group-sync/done", json={"requested_at": req, "note": "asked WhatsApp for 1 group"}).json()
-    assert done["done_at"] and done["note"] == "asked WhatsApp for 1 group"
-    assert c.get("/api/bot/outbox").json()["sync_request"] is None
+def test_whatsapp_group_attendance_is_removed(db, people):
+    """Group photos belong to HSE AI: Rehnuma's bot watches no group, the portal refuses group photos, and the group
+    page, its sync button and its remove options are gone."""
+    from app import main
+    c = client(db, main.app.router)              # called as the bot (device)
+    r = c.post("/api/attendance/mark", files={"file": ("a.jpg", _jpeg(), "image/jpeg")},
+               data={"group_name": "UAE NETKOM HSE PROGRAM", "checkin_only": "true"})
+    assert r.status_code == 409 and db.query(Attendance).count() == 0
+    for method, path in [("get", "/api/group/day"), ("delete", "/api/group?name=x"), ("get", "/api/group/photos/1"),
+                         ("delete", "/api/group/photos/1")]:
+        assert getattr(c, method)(path).status_code in (404, 405), path
+    b = client(db, botapi.router)
+    assert b.post("/api/bot/group-sync").status_code in (404, 405)
+    assert b.get("/api/bot/settings").json()["groups"] == []
 
 
 def test_reminder_points_to_the_app_and_stops_when_checked_in_there(db, people, monkeypatch):

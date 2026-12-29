@@ -57,7 +57,7 @@ const max = () => Math.max(1, ...(d.value?.week || []).map((w) => w.people))
 
       <div class="panel">
         <h3>Workers missing gear on {{ d.day }}</h3>
-        <table v-if="d.not_compliant.length">
+        <div v-if="d.not_compliant.length" class="x-scroll"><table>
           <thead><tr><th>Worker</th><th>Missing</th><th>Time</th><th /></tr></thead>
           <tbody>
             <tr v-for="p in d.not_compliant" :key="p.id">
@@ -67,7 +67,7 @@ const max = () => Math.max(1, ...(d.value?.week || []).map((w) => w.people))
               <td><router-link :to="`/hse/photos?photo=${p.photo_id}`">Photo</router-link></td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
         <p v-else class="muted">Nobody missing gear on this day.</p>
       </div>
 
